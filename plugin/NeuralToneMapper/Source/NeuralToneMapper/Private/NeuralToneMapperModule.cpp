@@ -74,6 +74,41 @@ void FNeuralToneMapperModule::CreateViewExtensionIfNeeded()
 	ViewExtension = FSceneViewExtensions::NewExtension<FNTMOSceneViewExtension>();
 
 	UE_LOG(LogTemp, Log, TEXT("[NTMO] Scene view extension created (GEngine present)."));
+
+	// Report the master switch once, loudly, at startup (1.1.17).
+	//
+	// Everything this plugin does is invisible when the switch is off: the image is Unreal's
+	// own, so an A/B "shows no change" and looks exactly like a broken shader, a stale DLL or a
+	// fix that did nothing. That ambiguity cost a test round: the plugin was disabled in
+	// Saved/Config/WindowsEditor/NeuralToneMapper.ini (bEnabled=False, written by the toggle)
+	// and two builds were tested against Unreal's tonemapper without noticing.
+	//
+	// Safe to query here: this runs from OnPostEngineInit, where the settings CDO exists --
+	// the module's own StartupModule runs at PostConfigInit, where it does not.
+	{
+		const UNTMOSettings* Settings = GetDefault<UNTMOSettings>();
+		const bool bEnabled = IsEnabled();
+		if (bEnabled)
+		{
+			UE_LOG(LogTemp, Log,
+				TEXT("[NTMO] ENABLED -- the plugin replaces Unreal's tonemapper. "
+				     "(project setting bEnabled=%d, r.NTMO.Enable=%d; -1 in the cvar means 'follow settings')"),
+				(Settings != nullptr && Settings->bEnabled) ? 1 : 0,
+				IConsoleManager::Get().FindConsoleVariable(TEXT("r.NTMO.Enable")) != nullptr
+					? IConsoleManager::Get().FindConsoleVariable(TEXT("r.NTMO.Enable"))->GetInt() : -1);
+		}
+		else
+		{
+			UE_LOG(LogTemp, Warning,
+				TEXT("[NTMO] DISABLED -- Unreal's own tonemapper is in charge, so every plugin change is "
+				     "invisible. Turn it on with the Build menu ('AI dynamic tone mapping'), the console "
+				     "command NTMO.Enable, or by setting bEnabled=True in "
+				     "Saved/Config/WindowsEditor/NeuralToneMapper.ini. (bEnabled=%d, r.NTMO.Enable=%d)"),
+				(Settings != nullptr && Settings->bEnabled) ? 1 : 0,
+				IConsoleManager::Get().FindConsoleVariable(TEXT("r.NTMO.Enable")) != nullptr
+					? IConsoleManager::Get().FindConsoleVariable(TEXT("r.NTMO.Enable"))->GetInt() : -1);
+		}
+	}
 }
 
 void FNeuralToneMapperModule::ShutdownModule()

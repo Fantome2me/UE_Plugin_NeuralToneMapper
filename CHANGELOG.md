@@ -1,3 +1,40 @@
+## 1.1.17 — 启动时大声报告总开关状态
+
+### 故障（测试流程，不是渲染）
+1.1.16 测完之后得到的反馈是「看不出任何改变和效果」。查下来不是渲染问题：工程里
+`Saved/Config/WindowsEditor/NeuralToneMapper.ini` 写着
+
+    [/Script/NeuralToneMapper.NTMOSettings]
+    bEnabled=False
+
+也就是**插件是关着的**，画面完全是 Unreal 自己的输出。两次对比自然一模一样。
+这个开关由 Build 菜单的勾选写入 Saved 配置并且一直记住，而 `UNTMOSettings::bEnabled`
+的默认值本身就是 `false`，所以「关着」是它最自然的状态，且没有任何提示。
+
+### 修法
+`CreateViewExtensionIfNeeded()` 里加一次启动日志（在 `OnPostEngineInit`，此时 settings CDO
+已存在；模块自己的 `StartupModule` 在 PostConfigInit，那里查 CDO 会空指针——这一点代码里
+早就注明过）：
+
+    [NTMO] ENABLED  -- the plugin replaces Unreal's tonemapper. (bEnabled=1, r.NTMO.Enable=-1)
+    [NTMO] DISABLED -- Unreal's own tonemapper is in charge, so every plugin change is
+                       invisible. Turn it on with the Build menu / NTMO.Enable / bEnabled=True.
+
+关着的时候用 Warning 级别，并且直接把三种打开方式写进日志里。
+
+### 顺带
+工程里的 `bEnabled` 已改成 `True`（原文件备份为 `NeuralToneMapper.ini.bak`），并用一次
+无任何 cvar 覆盖的启动验证过：
+
+    [NTMO] ENABLED -- the plugin replaces Unreal's tonemapper. (project setting bEnabled=1, r.NTMO.Enable=-1)
+    [NTMO] STATE outdev=0 match=1 ratio=1 refEnabled=1 exact=1 refContrast=0.00 pull=1.00 ...
+
+`exact=1` 说明 1.1.16 的引擎参考确实生效。
+
+### 边界
+这一版只加日志和一个配置值，不改渲染。另外说明：上一轮 00174/00175 那两张对比当时插件是
+开着的（两张画面确实不同），所以那一轮的结论仍然成立；只有 1.1.16 这一轮的测试是在关闭状态
+下做的，等于没有测到。
 ## 1.1.16 — 默认改用引擎自己的 FilmToneMap()（土地庙优先），并报告排除掉的四个假设
 
 用户把优先级降到一条：先修土地庙死黑，Main_Level 暂时不管。这一版据此把
