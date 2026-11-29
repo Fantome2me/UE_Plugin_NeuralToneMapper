@@ -293,6 +293,12 @@ float3 NTMO_EncodeOutput(float3 LinearColor, int OutputDevice, float Gamma)
  * The LUT is indexed in PQ space so HDR highlight precision is preserved with a
  * 16 bit texture. Values above 10000 nits saturate to index 1.0, which is fine
  * because the panel peak is enforced inside the bake anyway.
+ *
+ * 1.1.19 tried a log2 index instead, on the theory that a log curve is close to linear in
+ * log2 and therefore interpolates better than PQ (whose SDR dark cells span ~1.26 stops).
+ * Measured: Lvl_ThirdPerson 0.002..0.01 went -0.776 -> -0.799 stops and Main_Level was
+ * unchanged (+0.416 -> +0.416), so the grid was NOT the cause and the change was reverted
+ * rather than kept for a theory that did not survive its own test.
  */
 float3 NTMO_LinearToLutIndex(float3 LinearColor)
 {
@@ -309,3 +315,4 @@ float3 NTMO_LutIndexToLinear(float3 Index)
 		NTMO_ST2084ToLinear(Index.g),
 		NTMO_ST2084ToLinear(Index.b)) * 0.01f;
 }
+
