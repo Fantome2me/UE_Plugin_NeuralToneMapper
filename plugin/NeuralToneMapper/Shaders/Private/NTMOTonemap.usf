@@ -221,6 +221,9 @@ void MainPS(
 	const float2 ViewUV = (SvPosition.xy - LLFRect.xy) * LLFRect.zw;
 
 	float3 SceneColor = NTMOSceneColor.SampleLevel(NTMOSceneColorSampler, TextureUV, 0).rgb;
+	// Raw scene sample, kept for the diagnostic block: the exposure chain has three
+	// multiplicands and the only way to tell which one is wrong is to see this one.
+	const float3 DbgSceneRaw = SceneColor;
 
 	float3 Bloom = NTMOBloom.SampleLevel(NTMOBloomSampler, TextureUV, 0).rgb * NTMOBloomScale;
 
@@ -431,6 +434,14 @@ void MainPS(
 		if (NTMODebugView == 10)
 		{
 			Show = saturate(0.5f + log2(max(View.OneOverPreExposure, 1e-4f)) / 8.0f).xxx;
+		}
+		// 11 = the raw scene sample, before tint, bloom and exposure.
+		if (NTMODebugView == 11) { Show = NTMO_DbgLog2Lum(DbgSceneRaw).xxx; }
+		// 12 = the eye adaptation value the exposure is built from (white = on, black = 0).
+		if (NTMODebugView == 12)
+		{
+			const float GlobalExp = (NTMOApplyExposure != 0) ? NTMOEyeAdaptationBuffer[0].x : 0.0f;
+			Show = saturate(0.5f + log2(max(GlobalExp, 1e-4f)) / 8.0f).xxx;
 		}
 		// Same transfer as the image, so a capture decodes back to exactly these values.
 		OutColor = float4(NTMO_EncodeOutput(saturate(Show), NTMOOutputDevice, NTMOGamma), 1.0f);

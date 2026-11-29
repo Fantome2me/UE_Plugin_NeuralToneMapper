@@ -1,3 +1,49 @@
+## 1.1.23 — 曝光链逐个因子验证通过，误差缩到只剩一个量
+
+仍然**不改画面**。这一版把 `DebugView` 扩到 11（原始 SceneColor 采样）/ 12（眼睛适应缓冲里的
+曝光值），于是 1.1.22 留下的那个"到底是什么小了 1.8 倍"可以拆到每一个乘数上。
+
+### 逐因子验证（标板，手动曝光，场景线性值已知）
+
+| 量 | 实测 | 应有值 | 结论 |
+|---|---|---|---|
+| 原始 SceneColor / emissive | **2.502** | `1/OneOverPreExposure` = 2.532 | ✓ 场景缓冲带着预曝光，正确 |
+| `View.OneOverPreExposure` | 0.3949 | — | ✓ |
+| `EyeAdaptationBuffer[0].x` | 2.4066 | — | ✓ |
+| `Exposure = OneOverPre × GlobalExp` | 0.9514 | 0.3949 × 2.4066 = 0.9504 | ✓ 乘积自洽 |
+| 曲线输入 / emissive | 2.407 | `GlobalExposure` = 2.407 | ✓ |
+| 插件响应反推的曲线输入 | 2.78 | 实测输入 2.75 | ✓ 差 0.04 档 |
+| **Unreal 响应反推的曲线输入** | **5.06** | — | **差 1.8 倍** |
+
+也就是说：`SceneColor`、`OneOverPreExposure`、`GlobalExposure` 三个乘数**分别**都对，
+乘积也对，插件的响应又严格等于"这条电影曲线作用在这个输入上"（残差 0.04 档）。
+**唯一还没被独立验证的，只剩 `NTMOEyeAdaptationBuffer[0].x` 这一个读取本身**
+是否与 Unreal 色调映射器读到的是同一个值——其余全部排除。
+
+### 顺带排除的几项（都有实测或源码依据）
+
+- **曲线参数**：视图解析 slope 0.88 / toe 0.55 / shoulder 0.26 / black 0 / white 0.04 /
+  curveAmount 1.0 / TonemappingMethod 0（Filmic）/ BlueCorrection 0.6，与插件传入完全一致。
+- **`LUTMax = 1.05`**：引擎对 SDR+Filmic 会在采样后乘 1.05，但它在烘焙时已乘了
+  `LUTInvMax = 1/1.05`（`PostProcessCombineLUTs.usf:477`），净效果是恒等，插件不需要补。
+- **四边形的对齐**：按边沿检测逐列比对 `pat_ue` 与 `pat_on`，两个四边形的边界落在同一批
+  x 坐标上；差距不是"读错了方块"。
+- **传输函数**：单独的传输模型拟合残差 0.40 档，比曝光模型的 0.19 档差一倍；
+  两者都自由时反而更差（0.28），说明自由度用错了地方。
+
+### 没有做到的
+
+- 仍然没有修好土地庙的暗部。连续三版都是仪器版，这一点不该被包装成进展。
+- 标板上的 1.8 倍与土地庙的 0.83 档仍未对上；且手动曝光跑两次，`GlobalExposure`
+  本身就在 2.41 / 2.75 之间飘（0.19 档），说明标板这一侧的曝光也还没有真正钉死。
+
+### 下一步（唯一剩下的那个量）
+
+把 `NTMOEyeAdaptationBuffer[0].x` 的读取与 Unreal 自己的口径对上：
+给标板加一个 `AutoExposureMethod = Manual` 的 PostProcessVolume，此时引擎的
+`GlobalExposure = FixedExposure` 是可以解析算出的常数（`PostProcessEyeAdaptation.cpp:1575`），
+两者一比即可判定这个读取是否取错了缓冲、错了一帧、还是取到了另一个视图的值。
+
 ## 1.1.22 — 已知输入标板：把"哪里丢了暗部"从猜变成量
 
 这一版**不改画面**，只加仪器。前面十几轮都在真实关卡里改一处、截一张、看一个均值，

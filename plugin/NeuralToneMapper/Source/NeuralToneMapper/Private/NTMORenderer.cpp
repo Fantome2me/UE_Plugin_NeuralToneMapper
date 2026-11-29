@@ -285,7 +285,8 @@ static TAutoConsoleVariable<int32> CVarNTMODebugView(
 	TEXT("1 scene luminance, 2 LUT output, 3 decode output, 4 reference output,\n")
 	TEXT("5 log2(LUT/reference), 6 log2(decode/reference), 7 gates r=pull g=guard b=lit,\n")
 	TEXT("8 the pull's signed stop request, 9 the exposure this pass applies,\n")
-	TEXT("10 View.OneOverPreExposure. Luminance channels: 0.5 == 0.0078 display-linear."),
+	TEXT("10 View.OneOverPreExposure, 11 the raw scene sample, 12 the eye adaptation\n")
+	TEXT("value the exposure is built from. Luminance channels: 0.5 == 0.0078 display-linear."),
 	ECVF_RenderThreadSafe);
 
 // Chroma compensation on the decode path only. The LUT path has had its own
