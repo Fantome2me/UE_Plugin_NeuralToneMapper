@@ -143,6 +143,8 @@ int NTMOLightMapEnabled;
  *  half of the gate. Below DarkLo a cell counts as fully dark, above DarkHi not at all. */
 float NTMOMatchGuardDarkLo;
 float NTMOMatchGuardDarkHi;
+/** -1 = shipped guard weight, otherwise a fixed weight (0: trim never acts, 1: everywhere). */
+float NTMOTrimGuard;
 /** 1 = show Unlit, 2 = show log2(E). Diagnostics only; the image is otherwise replaced. */
 int NTMODebugLightMap;
 /** Chroma compensation applied to the decode path (see NTMO_DecodeChromaCompensate). */
@@ -324,7 +326,11 @@ void MainPS(
 				const float Guard = (NTMOLightMapEnabled != 0)
 					? (1.0f - Unlit * Dark)
 					: smoothstep(NTMOMatchGuardDarkLo, NTMOMatchGuardDarkHi, RatioLow.a);
-				DbgGates.y = Guard;
+				// -1 keeps the shipped weight; 0 leaves the decode alone; 1 makes the trim
+				// act everywhere. The guard was calibrated against a reference that was
+				// itself dark in the shadows, so its weight is a vartual-free question now.
+				const float GuardWeighted = (NTMOTrimGuard < 0.0f) ? Guard : NTMOTrimGuard;
+				DbgGates.y = GuardWeighted;
 				// Tone-dependent window: shadows get the plain window, highlights get the
 				// window plus the bias. The two knots are a broad "dark / not dark" split,
 				// not a black point -- anything above 0.06 reference luminance is "bright"
@@ -336,7 +342,7 @@ void MainPS(
 				// +/-3 stops is a backstop against a degenerate cell, not a tuning knob; the
 				// window above is what decides how much correction is asked for.
 				const float3 Trim = clamp((Target - RatioLow.rgb) * NTMORatioStrength,
-					-3.0f, 1.5f) * Guard;
+					-3.0f, 1.5f) * GuardWeighted;
 				Decoded *= exp2(Trim);
 			}
 			// ---- Near-black residual, fixed per pixel (1.1.13) ----------------
@@ -437,7 +443,44 @@ void MainPS(
 		}
 		// 11 = the raw scene sample, before tint, bloom and exposure.
 		if (NTMODebugView == 11) { Show = NTMO_DbgLog2Lum(DbgSceneRaw).xxx; }
-		// 12 = the eye adaptation value the exposure is built from (white = on, black = 0).
+		// 14 = split screen: the plugin's finished picture on the left, the reference (what the
+		// project's own curve would show for the same scene colour) on the right, drawn from
+		// the mirrored position. One run, one exposure, so "how far is the plugin's picture
+		// from its target" stops depending on the auto-exposure history of two separate
+		// editor sessions -- which is what has been blurring every whole-map measurement.
+		if (NTMODebugView == 14)
+		{
+			if (TextureUV.x < 0.5f)
+			{
+				Show = NTMO_DbgLog2Lum(max(Mapped, 1.0e-8f)).xxx;
+			}
+			else
+			{
+				const float2 MUV14 = float2((TextureUV.x - 0.5f) * 2.0f * 0.5f, TextureUV.y);
+				const float3 MScene14 = NTMOSceneColor.SampleLevel(NTMOSceneColorSampler, MUV14, 0).rgb;
+				const float3 MLinear14 = max(MScene14 * NTMOSceneColorTint, 0.0f) * Exposure;
+				const float3 MUVW14 =
+					saturate(NTMO_LinearToLutIndex(MLinear14)) * NTMOLutScale + NTMOLutOffset;
+				const float3 MRef14 =
+					max(NTMOLutReference.SampleLevel(NTMOLutSampler, MUVW14, 0).rgb, 0.0f);
+				Show = NTMO_DbgLog2Lum(MRef14).xxx;
+			}
+		}
+		// 15 = what the low-frequency trim thinks the error is (log2 decode/reference per
+		// cell, +-2 stops). It is the number the whole correction chain acts on, and it has
+		// never been visible: the trim is measurably inert while the per-pixel decode sits
+		// 0.74 stops above the reference, so either this is ~0 or it never reaches the pixel.
+		if (NTMODebugView == 15)
+		{
+			const float4 R = NTMORatioLow.SampleLevel(NTMORatioLowSampler, TextureUV, 0);
+			Show = NTMO_DbgStops(R.r).xxx;
+		}
+		// 16 = the reference luminance each cell measured (the gate's own input).
+		if (NTMODebugView == 16)
+		{
+			const float4 R = NTMORatioLow.SampleLevel(NTMORatioLowSampler, TextureUV, 0);
+			Show = NTMO_DbgLog2Lum(float3(R.a, R.a, R.a)).xxx;
+		}
 		if (NTMODebugView == 12)
 		{
 			const float GlobalExp = (NTMOApplyExposure != 0) ? NTMOEyeAdaptationBuffer[0].x : 0.0f;
@@ -494,3 +537,4 @@ void MainPS(
 
 	OutColor = float4(Encoded, 1.0f);
 }
+

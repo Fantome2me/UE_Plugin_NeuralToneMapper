@@ -129,6 +129,13 @@ void MainCS_RatioLow(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	// The LUT already stores linear display values (the encode happens after tone
 	// mapping), so this is a direct comparison in the same domain as the decode.
+	//
+	// 1.1.25 TRIED MEASURING THE OTHER WAY AND IT MADE NO DIFFERENCE.
+	// The suspicion was that decode(mean(x)) != mean(decode(x)) accounts for the gap
+	// between this pass's report and the screen (below +0.13 stops here against +0.74
+	// measured on the picture). Rewriting this to decode each of the four taps and average
+	// the results changed the stored value by 0.000 stops, so that theory is dead and the
+	// change was reverted rather than kept on the grounds that it is "more correct".
 	const float3 LutUVW = saturate(NTMO_LinearToLutIndex(LinearColor)) * NTMOLutScale + NTMOLutOffset;
 	const float3 Reference = min(max(NTMOLut.SampleLevel(NTMOLutSampler, LutUVW, 0).rgb, 0.0f),
 		NTMOOutputPeakLinear);

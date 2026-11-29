@@ -133,6 +133,14 @@ static TAutoConsoleVariable<float> CVarNTMOCurvePowerFadeLo(
 	0.02f,
 	TEXT("Display luminance below which the curve power is applied in full."),
 	ECVF_RenderThreadSafe);
+// -1 = shipped guard, 0 = trim never acts, 1 = trim acts everywhere.
+static TAutoConsoleVariable<float> CVarNTMOTrimGuard(
+	TEXT("r.NTMO.TrimGuard"),
+	-1.0f,
+	TEXT("Override the low-frequency trim's guard: -1 shipped, 0 the trim never acts,\n")
+	TEXT("1 the trim acts everywhere. The guard exists to protect the decoder's own toe in\n")
+	TEXT("unlit shadows, which was measured while the reference itself was still wrong."),
+	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOCurvePowerFadeHi(
 	TEXT("r.NTMO.CurvePowerFadeHi"),
 	0.25f,
@@ -588,6 +596,7 @@ public:
 		SHADER_PARAMETER(int32, NTMOLightMapEnabled)
 		SHADER_PARAMETER(float, NTMOMatchGuardDarkLo)
 		SHADER_PARAMETER(float, NTMOMatchGuardDarkHi)
+		SHADER_PARAMETER(float, NTMOTrimGuard)
 		SHADER_PARAMETER(int32, NTMODebugLightMap)
 		SHADER_PARAMETER(int32, NTMODebugView)
 		SHADER_PARAMETER(float, NTMOChromaAmount)
@@ -2235,6 +2244,12 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		PassParameters->NTMOMatchGuardDarkLo = FMath::Max(MatchSettings->MatchGuardDarkLo, 0.0f);
 		PassParameters->NTMOMatchGuardDarkHi = FMath::Max(MatchSettings->MatchGuardDarkHi,
 			PassParameters->NTMOMatchGuardDarkLo + 1.0e-5f);
+		// The guard was added when the reference itself was 0.8 stops dark in the shadows, to
+		// stop the trim from chasing it. Now that the reference is measured to match Unreal,
+		// this decides whether the guard still earns its place: 1 = trim acts everywhere,
+		// 0 = trim never acts, -1 = the shipped behaviour.
+		PassParameters->NTMOTrimGuard = FMath::Clamp(CVarNTMOTrimGuard.GetValueOnRenderThread(),
+			-1.0f, 1.0f);
 		PassParameters->NTMODebugLightMap = LightMapTexture != nullptr
 			? CVarNTMODebugLightMap.GetValueOnRenderThread() : 0;
 		PassParameters->NTMODebugView = CVarNTMODebugView.GetValueOnRenderThread();
