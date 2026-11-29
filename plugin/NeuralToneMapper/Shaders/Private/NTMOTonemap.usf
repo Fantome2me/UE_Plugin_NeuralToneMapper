@@ -124,6 +124,11 @@ float NTMORatioStrength;
  * only moving exposure.
  */
 float NTMOMatchHighlightBias;
+// Reference luminance over which the bias is faded in. The first version ramped from 0.004,
+// which meant the 0.01..0.03 band that carries half the frame was already treated as a
+// highlight and kept its haze. These two knots decide WHERE 'bright' starts.
+float NTMOMatchBiasStart;
+float NTMOMatchBiasEnd;
 
 // INPUT SIGNATURE MUST MATCH ScreenPass.usf
 // -----------------------------------------
@@ -220,7 +225,7 @@ void MainPS(
 				// window plus the bias. The two knots are a broad "dark / not dark" split,
 				// not a black point -- anything above 0.06 reference luminance is "bright"
 				// for the purpose of choosing the window.
-				const float Bright = smoothstep(0.004f, 0.060f, RatioLow.a);
+				const float Bright = smoothstep(NTMOMatchBiasStart, NTMOMatchBiasEnd, RatioLow.a);
 				const float WLo = NTMORatioLo + NTMOMatchHighlightBias * Bright;
 				const float WHi = NTMORatioHi + NTMOMatchHighlightBias * Bright;
 				const float3 Target = clamp(RatioLow.rgb, WLo, WHi);

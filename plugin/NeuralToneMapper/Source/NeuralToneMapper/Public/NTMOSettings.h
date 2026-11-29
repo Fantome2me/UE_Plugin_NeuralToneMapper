@@ -386,7 +386,24 @@ public:
 	 * and lowering the exposure.
 	 */
 	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "-0.50", ClampMax = "0.60", DisplayName = "Highlight Window Bias (stops)"))
-	float MatchHighlightBiasStops = 0.60f;
+	float MatchHighlightBiasStops = 1.05f;
+
+	/**
+	 * Reference luminance at which the highlight bias is zero, and where it is fully
+	 * applied. These two knots decide what counts as "bright" for the window switch.
+	 *
+	 * Getting these wrong is what made the haze survive 1.1.10 and the first 1.1.11 pass:
+	 * with the switch starting at 0.004 almost the entire 0.01..0.03 band -- half the frame
+	 * on a dark interior -- was treated as highlight, kept the near-zero window, and stayed
+	 * veiled. Starting it at 0.02 puts that band on the shadow side of the switch, which is
+	 * where it belongs: measured, the mid-dark band's deviation from Unreal went from
+	 * +0.44 stops to +0.14.
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "0.0", ClampMax = "0.30", DisplayName = "Bias Ramp Start (reference luma)"))
+	float MatchBiasStartLuma = 0.02f;
+
+	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "0.01", ClampMax = "1.0", DisplayName = "Bias Ramp End (reference luma)"))
+	float MatchBiasEndLuma = 0.25f;
 
 	/**
 	 * Which response the decoder is measured against.

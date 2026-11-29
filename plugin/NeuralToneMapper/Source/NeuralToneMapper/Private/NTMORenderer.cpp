@@ -144,6 +144,16 @@ static TAutoConsoleVariable<float> CVarNTMOMatchHi(
 	-1000.0f,
 	TEXT("Upper edge of the allowed low-frequency window, in stops (default from settings)."),
 	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOMatchBiasStart(
+	TEXT("r.NTMO.MatchBiasStart"),
+	-1.0f,
+	TEXT("Reference luminance where the highlight bias starts to fade in (default 0.02)."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOMatchBiasEnd(
+	TEXT("r.NTMO.MatchBiasEnd"),
+	-1.0f,
+	TEXT("Reference luminance where the highlight bias is fully applied (default 0.25)."),
+	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOMatchBias(
 	TEXT("r.NTMO.MatchBias"),
 	-1000.0f,
@@ -360,6 +370,8 @@ public:
 		SHADER_PARAMETER(float, NTMORatioHi)
 		SHADER_PARAMETER(float, NTMORatioStrength)
 		SHADER_PARAMETER(float, NTMOMatchHighlightBias)
+		SHADER_PARAMETER(float, NTMOMatchBiasStart)
+		SHADER_PARAMETER(float, NTMOMatchBiasEnd)
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -1580,6 +1592,10 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 	float MatchHi = MatchSettings->MatchWindowHiStops;
 	float MatchStrength = MatchSettings->MatchStrength;
 	float MatchHighlightBias = MatchSettings->MatchHighlightBiasStops;
+	// Where the bias starts. Reference luminance, not display luminance; 0.02/0.25 keeps the
+	// haze-carrying 0.01..0.03 band on the shadow side of the switch.
+	float MatchBiasStart = MatchSettings->MatchBiasStartLuma;
+	float MatchBiasEnd = MatchSettings->MatchBiasEndLuma;
 	{
 		const float LoOverride = CVarNTMOMatchLo.GetValueOnRenderThread();
 		const float HiOverride = CVarNTMOMatchHi.GetValueOnRenderThread();
@@ -1589,6 +1605,10 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		if (StrengthOverride >= 0.0f) { MatchStrength = StrengthOverride; }
 		const float BiasOverride = CVarNTMOMatchBias.GetValueOnRenderThread();
 		if (BiasOverride != -1000.0f) { MatchHighlightBias = BiasOverride; }
+		const float BiasStartOverride = CVarNTMOMatchBiasStart.GetValueOnRenderThread();
+		const float BiasEndOverride = CVarNTMOMatchBiasEnd.GetValueOnRenderThread();
+		if (BiasStartOverride >= 0.0f) { MatchBiasStart = BiasStartOverride; }
+		if (BiasEndOverride >= 0.0f) { MatchBiasEnd = BiasEndOverride; }
 	}
 	// A degenerate window (Lo > Hi) would make clamp() undefined; enforce the ordering.
 	if (MatchLo > MatchHi)
@@ -1724,6 +1744,8 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		PassParameters->NTMORatioHi = MatchHi;
 		PassParameters->NTMORatioStrength = FMath::Clamp(MatchStrength, 0.0f, 1.0f);
 		PassParameters->NTMOMatchHighlightBias = MatchHighlightBias;
+		PassParameters->NTMOMatchBiasStart = MatchBiasStart;
+		PassParameters->NTMOMatchBiasEnd = MatchBiasEnd;
 
 		// Diagnostic override, see r.NTMO.DebugReference. Both values bypass the decode, so
 		// the capture is the LUT itself and the comparison against Unreal is exact.
