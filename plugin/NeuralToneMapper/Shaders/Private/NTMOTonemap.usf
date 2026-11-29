@@ -148,6 +148,33 @@ int NTMODebugLightMap;
 /** Chroma compensation applied to the decode path (see NTMO_DecodeChromaCompensate). */
 float NTMOChromaAmount;
 
+// ---- Per-pixel pull onto the reference in the near-black band (1.1.13) ----
+// The trim below is measured on 1/8-resolution cells, so it can only be right for the
+// AVERAGE response of a cell. Inside a cell that mixes near-black pixels with lit ones -- a
+// dim interior, where every 8x8 block holds some small bright detail -- the average
+// describes the lit pixels and the black ones keep the decoder's lift. Measured on the
+// Underground interior that is the last and largest residual: the band Unreal renders below
+// 0.01 (18.6% of the frame) came out +1.24 stops bright with the trim at full strength, and
+// on screen it is the grey veil over the ceiling.
+//
+// It is exactly the part a low-frequency measurement structurally cannot see, so it is
+// fixed at the pixel instead: sample the reference response at THIS pixel's colour and blend
+// onto it. The blend is zero at true black -- there the decoder's own toe is the whole point
+// of the plugin and Unreal clips to nothing -- and it fades out again above the dark band,
+// where the measured trim is reliable and the model's colour character is wanted back.
+Texture3D NTMOLutReference;
+int NTMOLutReferenceEnabled;
+float NTMOPullLo;
+float NTMOPullHi;
+float NTMOPullOutLo;
+float NTMOPullOutHi;
+float NTMOPullStrength;
+/** Largest darkening the pull may apply, in stops. A bound, not a tuning knob. */
+#define NTMOPullMaxStops 0.75f
+/** Largest LIFT the pull may apply, in stops (1.1.18: the pull used to only darken, so a
+ *  decoder darker than the reference could not be corrected at all). */
+float NTMOPullLiftMaxStops;
+
 // INPUT SIGNATURE MUST MATCH ScreenPass.usf
 // -----------------------------------------
 // Unreal's fullscreen VS (ScreenPass.usf:12) declares
@@ -164,6 +191,7 @@ void MainPS(
 	out float4 OutColor : SV_Target0)
 {
 	float2 TextureUV = UVAndScreenPos.xy;
+	const float2 ViewUV = (SvPosition.xy - LLFRect.xy) * LLFRect.zw;
 
 	float3 SceneColor = NTMOSceneColor.SampleLevel(NTMOSceneColorSampler, TextureUV, 0).rgb;
 
@@ -199,7 +227,7 @@ void MainPS(
 	if (NTMOLocalEnabled != 0)
 	{
 		LocalCorrection = NTMOLocalCorrection.SampleLevel(NTMOLocalCorrectionSampler, TextureUV, 0);
-		LinearColor *= exp2(LocalCorrection.x);
+		LinearColor = max(SceneColor * NTMOSceneColorTint * exp2(LocalCorrection.x) + Bloom, 0) * Exposure;
 	}
 
 	// One 3D LUT fetch - identical cost to Unreal's own tonemapper.
@@ -221,8 +249,15 @@ void MainPS(
 	// before PQ/scRGB encoding. Keep HDR headroom and cap only to the display peak.
 	Mapped = min(max(Mapped, 0.0f), NTMOOutputPeakLinear);
 	if (LLFMix > 0) {
-		float4 reconstruction=LLFImage.SampleLevel(NTMOLocalCorrectionSampler,(SvPosition.xy-LLFRect.xy)*LLFRect.zw,0);
+		float4 reconstruction=LLFImage.SampleLevel(NTMOLocalCorrectionSampler,TextureUV,0);
 		if(NTMOOutputDevice!=NTMO_OUTPUT_PQ && NTMOOutputDevice!=NTMO_OUTPUT_SCRGB){
+			// Sampled up front because TWO things need it: the trim below, and the near-black
+			// pull after it. When the trim is switched off the pull still has to know whether
+			// the pixel is unlit, otherwise it would drag real shadows onto the reference --
+			// measured at -1.8 stops in the ThirdPerson shadows before this was hoisted.
+			const float Unlit = (NTMOLightMapEnabled != 0)
+				? NTMOLightMap.SampleLevel(NTMOLightMapSampler, TextureUV, 0).r
+				: 0.0f;
 			float3 Decoded=NTMO117Decode(LinearColor,reconstruction.rgb);
 			// ---- Pull the LOW-FREQUENCY response back onto the project's ----
 			// Per channel, so it corrects level, hue and saturation together. Where the
@@ -243,9 +278,7 @@ void MainPS(
 				// neither is dead black in genuine shadow. The illumination map decides it
 				// with radiance over albedo instead, so only cells that are BOTH dark in the
 				// reference AND receive almost no light are protected.
-				const float Unlit = (NTMOLightMapEnabled != 0)
-					? NTMOLightMap.SampleLevel(NTMOLightMapSampler, TextureUV, 0).r
-					: 0.0f;
+
 				const float Dark = 1.0f - smoothstep(NTMOMatchGuardDarkLo, NTMOMatchGuardDarkHi, RatioLow.a);
 				// No illumination map (forward shading, no GBuffer) falls back to the old
 				// luminance-only ramp, so the pass degrades instead of breaking.
@@ -265,6 +298,53 @@ void MainPS(
 				const float3 Trim = clamp((Target - RatioLow.rgb) * NTMORatioStrength,
 					-3.0f, 1.5f) * Guard;
 				Decoded *= exp2(Trim);
+			}
+			// ---- Near-black residual, fixed per pixel (1.1.13) ----------------
+			// Measured, not assumed: with the trim at full strength the band Unreal renders
+			// below 0.01 output was still +1.24 stops bright, because a 1/8-res cell average
+			// describes the lit pixels inside the cell and not the black ones. Here the
+			// reference is sampled at this pixel's own colour, so the correction has no
+			// averaging left in it. Zero at true black, faded out by PullOutHi, so it can
+			// only touch the band the trim cannot reach.
+			if (NTMOLutReferenceEnabled != 0)
+			{
+				const float3 RefUVW = saturate(NTMO_LinearToLutIndex(LinearColor)) * NTMOLutScale + NTMOLutOffset;
+				const float3 RefPixel = max(NTMOLutReference.SampleLevel(NTMOLutSampler, RefUVW, 0).rgb, 0.0f);
+				const float RefY = dot(RefPixel, float3(0.2126f, 0.7152f, 0.0722f));
+				// Gated by the illumination map: in a genuinely unlit shadow the decoder's own
+				// floor is the plugin's contribution and must survive, which is exactly where a
+				// measured run pulled the ThirdPerson shadows 1.8 stops below Unreal. Only a
+				// dark pixel that IS receiving light is a residual.
+				//
+				// 1.1.18: that reasoning only holds for DARKENING. When the decoder is darker
+				// than the reference, "the decoder's floor must survive" is precisely the dead
+				// black being reported, so the lit gate now applies to the darkening half only.
+				const float Lit = 1.0f - Unlit;
+				const float PullBase = smoothstep(NTMOPullLo, NTMOPullHi, RefY)
+					* (1.0f - smoothstep(NTMOPullOutLo, NTMOPullOutHi, RefY))
+					* NTMOPullStrength;
+
+				// ---- LUMINANCE ONLY, AND CAPPED ------------------------------
+				// Replacing the colour was the 1.1.13 mistake: the reference is a film
+				// curve port, so it is closer to neutral than the decoder, and replacing a
+				// chromatic near-black with it turned the ThirdPerson shadows grey and then
+				// black -- "dead black and darker overall" came back, both of them, from a
+				// correction that was otherwise doing its job on the Underground interior.
+				//
+				// So the pull moves the LEVEL and nothing else. The decoder's hue survives,
+				// which is what gives a shadow its dark-red floor.
+				//
+				// 1.1.18: the clamp used to be [-0.75, 0], i.e. the pull could only ever make
+				// a pixel darker. Measured consequence: with the decoder below the reference --
+				// exactly the reported case -- the correction did nothing at all. It now lifts
+				// too, with its own bound so a real shadow cannot be washed out either.
+				const float3 LumaWeights = float3(0.2126f, 0.7152f, 0.0722f);
+				const float DecodedY = dot(Decoded, LumaWeights);
+				const float RefY3 = dot(RefPixel, LumaWeights);
+				const float RawStops = log2(max(RefY3, 1.0e-6f) / max(DecodedY, 1.0e-6f));
+				const float Stops = clamp(RawStops, -NTMOPullMaxStops, NTMOPullLiftMaxStops);
+				const float LitGate = lerp(Lit, 1.0f, step(0.0f, RawStops));
+				Decoded *= exp2(Stops * PullBase * LitGate);
 			}
 			// Chroma compensation, deliberately outside the ratio the trim measures: the trim
 			// pulls the decode onto the reference's colour, so a boost inside the decode would

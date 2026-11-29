@@ -299,6 +299,14 @@ static TAutoConsoleVariable<float> CVarNTMOPull(
 	TEXT("Strength of the per-pixel pull onto the reference in the near-black band.\n")
 	TEXT("0 disables it, 1 applies it where the window says the pixel is dark but not black."),
 	ECVF_RenderThreadSafe);
+// 1.1.18: the pull was one-sided. It could only make a pixel darker, so where the decoder is
+// DARKER than the reference -- the reported dead black -- it did nothing at all.
+static TAutoConsoleVariable<float> CVarNTMOPullLift(
+	TEXT("r.NTMO.PullLift"),
+	1.0f,
+	TEXT("Largest LIFT the per-pixel pull may apply, in stops. 0 restores the one-sided 1.1.13\n"
+	     "behaviour, where the pull can only darken."),
+	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOPullLo(
 	TEXT("r.NTMO.PullLo"),
 	0.0008f,
@@ -539,6 +547,7 @@ public:
 		SHADER_PARAMETER(float, NTMOPullOutLo)
 		SHADER_PARAMETER(float, NTMOPullOutHi)
 		SHADER_PARAMETER(float, NTMOPullStrength)
+		SHADER_PARAMETER(float, NTMOPullLiftMaxStops)
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -2178,6 +2187,8 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			PassParameters->NTMOPullOutLo = PullOutLo;
 			PassParameters->NTMOPullOutHi = PullOutHi;
 			PassParameters->NTMOPullStrength = FMath::Clamp(CVarNTMOPull.GetValueOnRenderThread(), 0.0f, 1.0f);
+			PassParameters->NTMOPullLiftMaxStops = FMath::Clamp(
+				CVarNTMOPullLift.GetValueOnRenderThread(), 0.0f, 3.0f);
 		{
 			static bool bLoggedState = false;
 			if (!bLoggedState)
