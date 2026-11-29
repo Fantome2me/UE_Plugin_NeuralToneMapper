@@ -53,9 +53,8 @@
 StructuredBuffer<float4> NTMOEyeAdaptationBuffer;
 int NTMOApplyExposure;
 
-// View rect in PIXELS: xy = minimum, zw = size. Scene textures are addressed in their own
-// pixel space, so the rect has to be converted per texture -- they are not required to be
-// the same resolution (screen percentage).
+// View rect in PIXELS: xy = minimum, zw = size. NOT used for addressing any more (1.1.15);
+// see the note inside MainCS_LightMap. Still declared because the C++ side fills it.
 float4 NTMOSceneRect;
 
 /** Reflectance floor, so a black material does not divide by ~0 and report infinite light. */
@@ -80,34 +79,40 @@ void MainCS_LightMap(uint3 DispatchThreadId : SV_DispatchThreadID)
 		return;
 	}
 
-	const float2 UV = (float2(DispatchThreadId.xy) + 0.5f) * float2(1.0f / W, 1.0f / H);
+	// ---- Addressing: UV only (1.1.15) --------------------------------------
+	// This map covers exactly the same view as the two scene textures it reads, so its own
+	// UV *is* their UV. Up to 1.1.14 the same point was computed in three different spaces at
+	// once:
+	//   * the map's extent came from View.UnconstrainedViewRect / 8 (C++),
+	//   * the sample position was rebuilt from View.ViewRectMin / ViewSizeAndInvSize,
+	//   * and the result was divided by each scene texture's own GetDimensions.
+	// Those are only equal when the view rect happens to be the whole render target at 100%
+	// screen percentage. When it is not -- a non-16:9 viewport, editor DPI scaling, a
+	// HighResShot at another resolution -- the missing conversion (view rect -> texture rect)
+	// becomes a position-dependent misread: the gate samples illumination from the wrong part
+	// of the frame and then decides the shadow response from it. That is what was reported as
+	// "effects and colours are mapped into the wrong place, and changing the aspect ratio
+	// moves everything".
+	//
+	// In UV space there is nothing to convert, so no two rects can disagree.
+	const float2 Cell = float2(1.0f / W, 1.0f / H);
+	const float2 UV = (float2(DispatchThreadId.xy) + 0.5f) * Cell;
 
-	// Same 2x2-of-4x4 layout as NTMORatio.usf: one specular texel must not decide the
-	// illumination of a whole 8x8 cell. Offsets are in pixels, so they are divided by each
-	// texture's own size below.
+	// Four taps a quarter cell out from its centre: one specular texel must not decide the
+	// illumination of a whole cell. Expressed in cell units, so it follows the map's own
+	// resolution instead of assuming the 8x8 relation to the render target.
 	static const float2 kQuadOffsets[4] = {
-		float2(-2.0f, -2.0f), float2(2.0f, -2.0f), float2(-2.0f, 2.0f), float2(2.0f, 2.0f) };
-
-	const float2 PixelPos = NTMOSceneRect.xy + UV * NTMOSceneRect.zw;
-
-	uint AlbedoW = 0, AlbedoH = 0;
-	SceneTexturesStruct.GBufferCTexture.GetDimensions(AlbedoW, AlbedoH);
-	uint ColorW = 0, ColorH = 0;
-	SceneTexturesStruct.SceneColorTexture.GetDimensions(ColorW, ColorH);
-
-	// GetDimensions on an unbound textures returns 0; force a legal divisor either way.
-	const float2 AlbedoSize = max(float2(AlbedoW, AlbedoH), float2(1.0f, 1.0f));
-	const float2 ColorSize = max(float2(ColorW, ColorH), float2(1.0f, 1.0f));
+		float2(-0.25f, -0.25f), float2(0.25f, -0.25f), float2(-0.25f, 0.25f), float2(0.25f, 0.25f) };
 
 	float3 Albedo = 0.0f;
 	float3 Lit = 0.0f;
 	[unroll] for (int i = 0; i < 4; ++i)
 	{
-		const float2 P = PixelPos + kQuadOffsets[i];
+		const float2 SampleUV = saturate(UV + kQuadOffsets[i] * Cell);
 		Albedo += SceneTexturesStruct.GBufferCTexture.SampleLevel(
-			SceneTexturesStruct.PointClampSampler, P / AlbedoSize, 0).rgb;
+			SceneTexturesStruct.PointClampSampler, SampleUV, 0).rgb;
 		Lit += SceneTexturesStruct.SceneColorTexture.SampleLevel(
-			SceneTexturesStruct.PointClampSampler, P / ColorSize, 0).rgb;
+			SceneTexturesStruct.PointClampSampler, SampleUV, 0).rgb;
 	}
 	Albedo *= 0.25f;
 	Lit *= 0.25f;
