@@ -323,12 +323,41 @@ float3 NTMO_EncodeOutput(float3 LinearColor, int OutputDevice, float Gamma)
  * unchanged (+0.416 -> +0.416), so the grid was NOT the cause and the change was reverted
  * rather than kept for a theory that did not survive its own test.
  */
-float3 NTMO_LinearToLutIndex(float3 LinearColor)
-{
+float3 NTMO_LinearToLutIndex(float3 LinearColor){
 	return float3(
 		NTMO_LinearToST2084(LinearColor.r * 100.0f),
 		NTMO_LinearToST2084(LinearColor.g * 100.0f),
 		NTMO_LinearToST2084(LinearColor.b * 100.0f));
+}
+
+/**
+ * Unreal's screen vignette, which the plugin has always assumed away.
+ *
+ * PostProcessTonemap.usf:523 multiplies the scene by ComputeVignetteMask BEFORE the tone
+ * curve, so a project with any vignette intensity gets a spatial level difference the plugin
+ * never reproduced. Measured on Main_Level: the error against Unreal grows from +0.43 stops
+ * at the centre of the frame to +1.12 at the corners -- the exact signature of a missing
+ * mask, and 0.4 intensity is on by default in every project.
+ *
+ * This is the cosine-fourth-law path (PostProcessCommon.ush:186), which is what the engine
+ * uses unless an advanced vignette type is selected.
+ */
+float NTMO_VignetteMask(float2 TextureUV, float Intensity, float Aspect)
+{
+	if (Intensity <= 0.0f)
+	{
+		return 1.0f;
+	}
+	// VignetteSpace(): scale so the mask is a circle with a consistent corner intensity.
+	// The input is the LENS viewport position, which spans [-1, 1] across the frame -- not
+	// the [0, 1] texture UV. Feeding it UV made the mask 4x too weak at the corners
+	// (0.918 instead of 0.723 at intensity 0.4), which is why the first version only took
+	// 0.29 of the 0.69 stops of measured corner error.
+	const float Scale = 1.41421356f / sqrt(1.0f + Aspect * Aspect);
+	float2 Pos = (TextureUV * 2.0f - 1.0f) * float2(1.0f, Aspect) * Scale;
+	Pos *= Intensity;
+	const float R = rcp(dot(Pos, Pos) + 1.0f);
+	return R * R;
 }
 
 float3 NTMO_LutIndexToLinear(float3 Index)

@@ -149,6 +149,9 @@ float NTMOTrimGuard;
 int NTMODebugLightMap;
 /** Chroma compensation applied to the decode path (see NTMO_DecodeChromaCompensate). */
 float NTMOChromaAmount;
+/** Screen vignette: intensity from the post process volume, aspect from the view rect. */
+float NTMOVignetteIntensity;
+float NTMOVignetteAspect;
 
 // ---- Per-pixel pull onto the reference in the near-black band (1.1.13) ----
 // The trim below is measured on 1/8-resolution cells, so it can only be right for the
@@ -245,8 +248,11 @@ void MainPS(
 	}
 
 	// SceneColorTint applies to scene colour only; bloom is added afterwards, matching
-	// Unreal's ordering. VignetteMask is assumed 1 (see the header note).
+	// Unreal's ordering. The vignette is no longer assumed away: Unreal multiplies both the
+	// scene and the bloom by it before the curve, and a project with the default 0.4
+	// intensity was measured to pull its own corners 1.1 stops below the plugin's.
 	float3 LinearColor = SceneColor * NTMOSceneColorTint + Bloom;
+	LinearColor *= NTMO_VignetteMask(TextureUV, NTMOVignetteIntensity, NTMOVignetteAspect);
 	LinearColor = max(LinearColor, 0.0f) * Exposure;
 
 	// ---- Scene-referred local exposure (pre-curve) -------------------------
@@ -564,4 +570,5 @@ void MainPS(
 
 	OutColor = float4(Encoded, 1.0f);
 }
+
 

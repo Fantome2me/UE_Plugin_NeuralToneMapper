@@ -1,4 +1,4 @@
-﻿// Copyright (c) 2026. All Rights Reserved.
+// Copyright (c) 2026. All Rights Reserved.
 
 #include "NTMORenderer.h"
 #include "Async/Async.h"
@@ -148,6 +148,25 @@ static TAutoConsoleVariable<int32> CVarNTMODebugRatio(
 	0,
 	TEXT("Force the ratio pass's stored value: 0 normal, 1 forces +3 stops, -1 forces -3.\n")
 	TEXT("If the picture does not move, the trim is not reading that texture."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOWhiteTemp(
+	TEXT("r.NTMO.WhiteTemp"),
+	-1.0f,
+	TEXT("Override the white balance temperature the LUT bake uses. -1 follows the volume.\n")
+	TEXT("6500 removes the white balance entirely, which isolates its port from everything\n")
+	TEXT("else: it is the identity on a neutral map and active on a graded one."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOWhiteTint(
+	TEXT("r.NTMO.WhiteTint"),
+	-1000.0f,
+	TEXT("Override the white balance tint. -1000 follows the volume."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOVignette(
+	TEXT("r.NTMO.Vignette"),
+	-1.0f,
+	TEXT("Vignette intensity. -1 follows the post process volume, 0 disables it.\n")
+	TEXT("The plugin used to assume the mask was 1; measured on Main_Level that left the\n")
+	TEXT("plugin 1.1 stops brighter than Unreal at the corners of the frame."),
 	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOCurvePowerFadeHi(
 	TEXT("r.NTMO.CurvePowerFadeHi"),
@@ -609,6 +628,8 @@ public:
 		SHADER_PARAMETER(int32, NTMODebugLightMap)
 		SHADER_PARAMETER(int32, NTMODebugView)
 		SHADER_PARAMETER(float, NTMOChromaAmount)
+		SHADER_PARAMETER(float, NTMOVignetteIntensity)
+		SHADER_PARAMETER(float, NTMOVignetteAspect)
 		SHADER_PARAMETER(float, NTMOEncodeExponent)
 		// 1.1.13 near-black residual: the reference sampled per pixel.
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D, NTMOLutReference)
@@ -1528,6 +1549,22 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			// nothing for a neutral project and needs no switch.
 			PassParameters->NTMOWhiteTemp = FMath::Clamp(PP.WhiteTemp, 1000.0f, 20000.0f);
 			PassParameters->NTMOWhiteTint = FMath::Clamp(PP.WhiteTint, -1.0f, 1.0f);
+			// Overrides for isolating the white balance: it is the one stage that is the
+			// identity on the shrine (6500 K, no volume override) and active on Main_Level
+			// (5500 K), so any error in this port shows up as a map-dependent level error --
+			// exactly the shape being chased. -1 follows the volume.
+			{
+				const float TempOverride = CVarNTMOWhiteTemp.GetValueOnRenderThread();
+				if (TempOverride > 0.0f)
+				{
+					PassParameters->NTMOWhiteTemp = FMath::Clamp(TempOverride, 1000.0f, 20000.0f);
+				}
+				const float TintOverride = CVarNTMOWhiteTint.GetValueOnRenderThread();
+				if (TintOverride != -1000.0f)
+				{
+					PassParameters->NTMOWhiteTint = FMath::Clamp(TintOverride, -1.0f, 1.0f);
+				}
+			}
 
 			// Unreal's film curve, exactly as the volume resolves it. 0.90 / 0.575 on this
 			// project against the engine's 0.88 / 0.55 -- a difference large enough that the
@@ -2264,6 +2301,15 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		PassParameters->NTMODebugLightMap = LightMapTexture != nullptr
 			? CVarNTMODebugLightMap.GetValueOnRenderThread() : 0;
 		PassParameters->NTMODebugView = CVarNTMODebugView.GetValueOnRenderThread();
+		// Unreal's vignette, which the plugin assumed away until 1.1.27.
+		{
+			const float VigOverride = CVarNTMOVignette.GetValueOnRenderThread();
+			PassParameters->NTMOVignetteIntensity = (VigOverride >= 0.0f)
+				? VigOverride : FMath::Max(View.FinalPostProcessSettings.VignetteIntensity, 0.0f);
+			const FIntRect VR = View.UnscaledViewRect;
+			PassParameters->NTMOVignetteAspect = (VR.Width() > 0)
+				? (float)VR.Height() / (float)VR.Width() : 1.0f;
+		}
 		{
 			const float ChromaOverride = CVarNTMODecodeChroma.GetValueOnRenderThread();
 			PassParameters->NTMOChromaAmount = FMath::Clamp(
@@ -2426,4 +2472,6 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 
 	return FScreenPassTexture(Output);
 }
+
+
 
