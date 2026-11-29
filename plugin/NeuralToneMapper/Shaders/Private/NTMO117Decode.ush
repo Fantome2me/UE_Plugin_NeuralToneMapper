@@ -1,0 +1,70 @@
+// Copyright (c) 2026. All Rights Reserved.
+//
+// The NTM 1.1.7 SDR decode, shared so more than one pass can evaluate it.
+//
+// WHY THIS IS A SEPARATE HEADER
+// ----------------------------
+// 1.1.10 added a pass that measures how far this decode departs from Unreal's own
+// response (see NTMORatio.usf). That pass has to run the identical maths, otherwise
+// the reference it builds describes a different operator than the one the tonemap
+// actually uses -- and the correction it produces would be calibrated against
+// something that never reaches the screen. Keeping one copy removes that whole class
+// of drift.
+//
+// The network is a pointwise function of (scene colour, learned LLF reconstruction),
+// so it can be evaluated at any resolution, including the 1/8-res grid the reference
+// pass runs on.
+
+#pragma once
+
+// Idempotent (NTMOCommon.ush has its own #pragma once), included so this header is
+// self-sufficient no matter which translation unit pulls it in first.
+#include "NTMOCommon.ush"
+#include "NTMO117Weights.ush"
+
+/**
+ * Scene-linear colour + learned reconstruction -> display-referred SDR colour.
+ *
+ * Three stages, and the middle one is the part that was missing before 1.1.7:
+ *
+ *   1. a 24-unit ReLU MLP over the tone-shaped scene colour and the LLF output,
+ *      producing an sRGB code value;
+ *   2. a scene-dependent toe that restores the shadow floor the plain decode loses;
+ *      without it dark indoor scenes clipped to black;
+ *   3. a luminance lift that opens the low end further and is wound down above 0.32
+ *      display luminance.
+ *
+ * Stage 2 is `max(toe - luma, 0)`, so it can only ever ADD; it is a floor, not a
+ * gain. Stage 3 is a pure per-pixel multiplier and is therefore a global brightening
+ * of everything below ~0.75 display luminance -- which is exactly why 1.1.10 has to
+ * bound its low-frequency component separately instead of clamping the result.
+ */
+float3 NTMO117Decode(float3 scene, float3 reconstruction)
+{
+	float3 x = sqrt(saturate(scene / (1 + scene)));
+	float3 f = saturate(reconstruction);
+	float3 y = x + float3(N117OB[0], N117OB[1], N117OB[2]);
+	[unroll] for (int j = 0; j < 24; j++)
+	{
+		float h = N117HB[j];
+		[unroll] for (int c = 0; c < 3; c++)
+		{
+			h += x[c] * N117H[6 * j + c] + f[c] * N117H[6 * j + 3 + c];
+		}
+		y += max(h, 0) * float3(N117O[j], N117O[24 + j], N117O[48 + j]);
+	}
+	float3 code = saturate(y * saturate(max(x.r, max(x.g, x.b)) * 128));
+	float3 mapped = lerp(code / 12.92, pow((code + .055) / 1.055, 2.4), step(.04045, code));
+	// Restore a scene-dependent toe, not a constant display black pedestal.
+	const float3 weights = float3(.2126, .7152, .0722);
+	float luma = dot(mapped, weights);
+	float3 positiveScene = max(scene, 0);
+	float inputY = dot(positiveScene, weights);
+	float toe = .42 * inputY / (1 + 35 * inputY) * (1 - smoothstep(.002, .015, luma));
+	float3 chroma = lerp(positiveScene / max(inputY, 1e-8), mapped / max(luma, 1e-8),
+		smoothstep(.0001, .001, luma));
+	float3 restored = mapped + max(toe - luma, 0) * chroma;
+	float lift = .48 / (1 + 12 * luma) * (1 - smoothstep(.32, .75, luma));
+	float peak = max(restored.r, max(restored.g, restored.b));
+	return restored * min(exp2(lift), rcp(max(peak, 1e-8)));
+}

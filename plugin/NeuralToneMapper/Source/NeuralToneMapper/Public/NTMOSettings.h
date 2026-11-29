@@ -329,6 +329,64 @@ public:
 	UPROPERTY(config, EditAnywhere, Category = "Local Operator", meta = (ClampMin = "0.1", ClampMax = "4.0", DisplayName = "Gain Clamp (stops)"))
 	float LocalGainClampStops = 1.5f;
 
+	// -----------------------------------------------------------------------
+	// Unreal tonal match (NTM 1.1.10)
+	//
+	// The neural decode is a learned per-pixel map, so on a scene it was not trained for
+	// it can sit above Unreal's own film curve by a lot: on a dark interior the plugin
+	// measures +0.5 stops over Unreal averaged across the frame, and the deficit is
+	// concentrated in the shadows because Unreal's toe compresses the low end and the
+	// decode's `lift` term does not.
+	//
+	// This group measures that departure on an 1/8-resolution grid (a low-frequency-only
+	// quantity) and pulls ONLY the low-frequency part back into the window below. Every
+	// pixel's own departure from its neighbourhood -- the restored toe, the detail, the
+	// local contrast -- is left untouched, which is why this can remove a global
+	// brightening without also removing the shadow lift. A per-pixel clamp cannot: it
+	// scales both at once.
+	// -----------------------------------------------------------------------
+
+	/**
+	 * Enable the low-frequency tonal match. Off restores the raw 1.1.7 decode, so it is
+	 * also the A/B switch for the whole feature.
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (DisplayName = "Match Unreal Tonal Level"))
+	bool bMatchUnrealTonalLevel = true;
+
+	/**
+	 * Bottom edge of the window, in stops relative to Unreal's response. Negative values
+	 * let the plugin sit that much DARKER than Unreal before the correction pulls it back
+	 * up, so a small under-exposure is tolerated rather than forced.
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "-1.5", ClampMax = "0.0", DisplayName = "Window Bottom (stops)"))
+	float MatchWindowLoStops = -0.20f;
+
+	/**
+	 * Top edge of the window, in stops. 0 forces the low-frequency response to land
+	 * exactly on Unreal's; a small positive value keeps some of the plugin's own
+	 * brightness character. This is the knob that trades "matches Unreal" against
+	 * "keeps the model's look".
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "-0.25", ClampMax = "1.0", DisplayName = "Window Top (stops)"))
+	float MatchWindowHiStops = -0.10f;
+
+	/** 0 leaves the decode untouched, 1 applies the full trim. Fractional to fade it in. */
+	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "0.0", ClampMax = "1.0", DisplayName = "Match Strength"))
+	float MatchStrength = 1.0f;
+
+	/**
+	 * Which response the decoder is measured against.
+	 *
+	 * On  - Unreal's own film curve (film slope / toe / shoulder / clips resolved from the
+	 *       post process volume), baked through this project's grading. That is what the
+	 *       pass is for: put the plugin's low-frequency level where Unreal's is.
+	 * Off - the plugin's own LUT path. Cheap (no second bake) and it still removes the
+	 *       decode's own excess, but it converges on the plugin's curve rather than on
+	 *       Unreal's, so it always leaves a per-project residual behind.
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (DisplayName = "Match Against Unreal Film Curve"))
+	bool bMatchAgainstUnrealCurve = true;
+
 	/** Enable the on-screen debug view (curve plot in the corner). */
 	UPROPERTY(config, EditAnywhere, Category = "Debug", meta = (DisplayName = "Show Debug Overlay"))
 	bool bShowDebugOverlay = false;

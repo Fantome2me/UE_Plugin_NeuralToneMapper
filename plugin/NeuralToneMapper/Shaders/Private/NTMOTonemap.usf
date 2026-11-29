@@ -93,29 +93,24 @@ int NTMOApplyExposure;
 Texture2D LLFImage;
 float4 LLFRect;
 float LLFMix;
-#include "NTMO117Weights.ush"
-float3 NTMO117Decode(float3 scene, float3 reconstruction)
-{
-    float3 x=sqrt(saturate(scene/(1+scene)));float3 f=saturate(reconstruction);
-    float3 y=x+float3(N117OB[0],N117OB[1],N117OB[2]);
-    [unroll] for(int j=0;j<24;j++){
-        float h=N117HB[j];[unroll] for(int c=0;c<3;c++)h+=x[c]*N117H[6*j+c]+f[c]*N117H[6*j+3+c];
-        y+=max(h,0)*float3(N117O[j],N117O[24+j],N117O[48+j]);
-    }
-    float3 code=saturate(y*saturate(max(x.r,max(x.g,x.b))*128));
-    float3 mapped=lerp(code/12.92,pow((code+.055)/1.055,2.4),step(.04045,code));
-    // Restore a scene-dependent toe, not a constant display black pedestal.
-    const float3 weights=float3(.2126,.7152,.0722);
-    float luma=dot(mapped,weights);
-    float3 positiveScene=max(scene,0);
-    float inputY=dot(positiveScene,weights);
-    float toe=.42*inputY/(1+35*inputY)*(1-smoothstep(.002,.015,luma));
-    float3 chroma=lerp(positiveScene/max(inputY,1e-8),mapped/max(luma,1e-8),smoothstep(.0001,.001,luma));
-    float3 restored=mapped+max(toe-luma,0)*chroma;
-    float lift=.48/(1+12*luma)*(1-smoothstep(.32,.75,luma));
-    float peak=max(restored.r,max(restored.g,restored.b));
-    return restored*min(exp2(lift),rcp(max(peak,1e-8)));
-}
+// The 1.1.7 decode itself, now shared with NTMORatio.usf so the reference that pass
+// measures is produced by exactly the same code the screen goes through.
+#include "NTMO117Decode.ush"
+
+// ---- Low-frequency tonal reference (1.1.10) ------------------------------
+// 1/8-resolution field built by NTMORatio.usf. xyz is log2( decode / project response )
+// PER CHANNEL, w is the reference's luminance for that cell. `RatioLow` is therefore the
+// decoder's low-frequency departure from the project's own look -- level AND colour;
+// clamping that and leaving the per-pixel remainder alone is what separates "the whole
+// frame is too bright / too yellow" from "the shadows were opened".
+Texture2D<float4> NTMORatioLow;
+SamplerState NTMORatioLowSampler;
+int NTMORatioLowEnabled;
+/** Window the low-frequency response is allowed to occupy, in stops. */
+float NTMORatioLo;
+float NTMORatioHi;
+/** 0 leaves the decode untouched, 1 applies the full low-frequency trim. */
+float NTMORatioStrength;
 
 // INPUT SIGNATURE MUST MATCH ScreenPass.usf
 // -----------------------------------------
@@ -192,47 +187,30 @@ void MainPS(
 	if (LLFMix > 0) {
 		float4 reconstruction=LLFImage.SampleLevel(NTMOLocalCorrectionSampler,(SvPosition.xy-LLFRect.xy)*LLFRect.zw,0);
 		if(NTMOOutputDevice!=NTMO_OUTPUT_PQ && NTMOOutputDevice!=NTMO_OUTPUT_SCRGB){
-			// 1.1.9 - keep the decoder's toe (that is what stops the shadows going dead)
-			// but stop it from rewriting the picture's brightness and colourfulness.
-			//
-			// Measured on the Underground level at Intensity 1.0: the decoded result was
-			// +3.6 L* brighter and 29% less chromatic than the base curve, which is the
-			// "washed out compared with Unreal" the whole report was about. The toe is
-			// local and useful; a global lift and a global desaturation are not, and the
-			// decoder has no business changing them.
-			//
-			// So constrain the decoded candidate against the base curve before blending:
-			//   luminance  may move at most +-0.2 stops
-			//   chroma     may not fall below 0.9x the base curve's
-			// Both bounds are relative to Mapped, so a scene the decoder agrees with is
-			// untouched, and the toe still reaches the shadow pixels because it lives
-			// inside the same candidate.
-			float3 decoded = NTMO117Decode(LinearColor, reconstruction.rgb);
-			const float3 LumaW = float3(0.2126f, 0.7152f, 0.0722f);
-			const float BaseY = max(dot(Mapped, LumaW), 1.0e-6f);
-			const float DecY  = max(dot(decoded, LumaW), 1.0e-6f);
-
-			// The bound has to be ASYMMETRIC and tonal. A flat +-0.2 stop window (tried
-			// first) clamped the toe's shadow lift away and the darks went dead black again,
-			// which is the one thing the hotfix exists to prevent. The lift we want to keep
-			// lives in the shadows; the washout we want to stop is a midtone/highlight lift.
-			//
-			//   deep shadows : allow up to +0.5 stop of lift  (this is the toe, keep it)
-			//   midtones up  : allow only +0.10 stop          (this is the washout, stop it)
-			//   downward     : capped at -0.20 stop everywhere
-			const float LiftMax = lerp(0.50f, 0.10f, smoothstep(0.02f, 0.30f, BaseY));
-			decoded *= clamp(DecY / BaseY, 0.87055f, exp2(LiftMax)) * BaseY / DecY;
-
-			const float3 DecChroma = decoded - dot(decoded, LumaW);
-			const float3 BaseChroma = Mapped - dot(Mapped, LumaW);
-			const float DecLen = length(DecChroma);
-			const float BaseLen = length(BaseChroma);
-			if (DecLen < 0.9f * BaseLen)
+			float3 Decoded=NTMO117Decode(LinearColor,reconstruction.rgb);
+			// ---- Pull the LOW-FREQUENCY response back onto the project's ----
+			// Per channel, so it corrects level, hue and saturation together. Where the
+			// ratio already sits inside [Lo, Hi] this evaluates to exactly 1.0 and the
+			// pixel is untouched. The clamps are guard rails, not tuning knobs.
+			if (NTMORatioLowEnabled != 0)
 			{
-				decoded = dot(decoded, LumaW) + DecChroma * min(0.9f * BaseLen / max(DecLen, 1.0e-6f), 1.1f);
+				const float4 RatioLow = NTMORatioLow.SampleLevel(NTMORatioLowSampler, TextureUV, 0);
+				// Fade out only where the reference itself is essentially black: there the
+				// ratio is the quotient of two tiny numbers and forcing it to 1 would invent
+				// a value. The first version of this guard faded from 0.0015 to 0.02, which
+				// covered most of a dark interior and left the decoder's own shadow lift
+				// fully in place -- measured as a grey veil over the whole frame (the plugin
+				// put 1% of its darkest pixels below 1/255 where Unreal puts 100%). The
+				// range is now an order of magnitude lower, so it only protects true black.
+				const float Guard = smoothstep(0.00015f, 0.0015f, RatioLow.a);
+				const float3 Target = clamp(RatioLow.rgb, NTMORatioLo, NTMORatioHi);
+				// +/-3 stops is a backstop against a degenerate cell, not a tuning knob; the
+				// window above is what decides how much correction is asked for.
+				const float3 Trim = clamp((Target - RatioLow.rgb) * NTMORatioStrength,
+					-3.0f, 1.5f) * Guard;
+				Decoded *= exp2(Trim);
 			}
-
-			Mapped = lerp(Mapped, max(decoded, 0.0f), LLFMix);
+			Mapped=lerp(Mapped,Decoded,LLFMix);
 		}else{
 		float stops=reconstruction.a;
 		float peakFraction=max(Mapped.r,max(Mapped.g,Mapped.b))/NTMOOutputPeakLinear;

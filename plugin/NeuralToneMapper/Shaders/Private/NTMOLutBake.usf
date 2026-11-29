@@ -88,6 +88,94 @@ float NTMOColorCorrectionShadowsMax;
 float NTMOColorCorrectionHighlightsMin;
 float NTMOColorCorrectionHighlightsMax;
 
+// ---- Unreal reference LUT (1.1.10) ---------------------------------------
+// When NTMOReferenceLut is 1 this shader bakes UNREAL's tone response instead of the
+// plugin's: the same white balance / ExpandGamut / ColorCorrectAll chain (already
+// ported above), followed by Unreal's own film curve rather than the learned MaxRGB
+// curve, and none of the plugin's look parameters.
+//
+// It exists so the low-frequency tonal match in NTMORatio.usf has something honest to
+// compare against. Before this, that pass measured the decode against the plugin's OWN
+// LUT path, which is not what Unreal renders -- measured on the Underground interior the
+// plugin's LUT path sits about 0.7 stops below Unreal, so the correction stopped 0.5
+// stops short and simply could not be tuned to close the gap on any other project.
+int NTMOReferenceLut;
+float NTMOFilmSlope;
+float NTMOFilmToe;
+float NTMOFilmShoulder;
+float NTMOFilmBlackClip;
+float NTMOFilmWhiteClip;
+
+/**
+ * Unreal 5.8 TonemapCommon.ush FilmToneMap(), tonal path.
+ *
+ * Two deliberate omissions, both of which only touch CHROMA and therefore cannot move a
+ * luminance reference:
+ *   * the RRT "glow" (ACESlib.Tonescales glow_fwd) scales AP0 by a factor driven by
+ *     `rgb_2_saturation`, which is exactly 0 for a neutral colour;
+ *   * the red modifier adds hueWeight * saturation * (pivot - r) to AP0.r, also zero
+ *     when saturation is 0.
+ * For a chromatic colour the two are second-order on luminance, and the quantity this
+ * LUT is used for is a ratio of luminances. Reproducing them would mean porting the
+ * whole ACES RRT prelude for a reference that is then only low-pass filtered.
+ *
+ * Everything else -- the pre/post desaturate, the toe/straight/shoulder solve around
+ * InMatch = OutMatch = 0.18 and the smoothstep splice -- is the engine's code verbatim.
+ */
+float3 NTMO_UnrealFilmToneMap(float3 ColorAP1)
+{
+	const float3 AP1_RGB2Y = float3(0.2722287f, 0.6740818f, 0.0536895f);
+
+	float3 WorkingColor = max(0.0f, ColorAP1);
+	// Pre desaturate (Unreal keeps 96% of the colour).
+	WorkingColor = lerp(dot(WorkingColor, AP1_RGB2Y), WorkingColor, 0.96f);
+
+	const float ToeScale = 1.0f + NTMOFilmBlackClip - NTMOFilmToe;
+	const float ShoulderScale = 1.0f + NTMOFilmWhiteClip - NTMOFilmShoulder;
+
+	const float InMatch = 0.18f;
+	const float OutMatch = 0.18f;
+
+	float ToeMatch;
+	if (NTMOFilmToe > 0.8f)
+	{
+		// 0.18 lands on the straight segment.
+		ToeMatch = (1.0f - NTMOFilmToe - OutMatch) / NTMOFilmSlope + log10(InMatch);
+	}
+	else
+	{
+		// 0.18 lands on the toe; solve for the toe's log-space centre.
+		const float bt = (OutMatch + NTMOFilmBlackClip) / ToeScale - 1.0f;
+		ToeMatch = log10(InMatch) - 0.5f * log((1.0f + bt) / (1.0f - bt)) * (ToeScale / NTMOFilmSlope);
+	}
+
+	const float StraightMatch = (1.0f - NTMOFilmToe) / NTMOFilmSlope - ToeMatch;
+	const float ShoulderMatch = NTMOFilmShoulder / NTMOFilmSlope - StraightMatch;
+
+	const float3 LogColor = log10(max(WorkingColor, 1.0e-8f));
+	const float3 StraightColor = NTMOFilmSlope * (LogColor + StraightMatch);
+	const float3 ToeColor = -NTMOFilmBlackClip + (2.0f * ToeScale) /
+		(1.0f + exp((-2.0f * NTMOFilmSlope / ToeScale) * (LogColor - ToeMatch)));
+	const float3 ShoulderColor = (1.0f + NTMOFilmWhiteClip) - (2.0f * ShoulderScale) /
+		(1.0f + exp((2.0f * NTMOFilmSlope / ShoulderScale) * (LogColor - ShoulderMatch)));
+
+	// Per-channel selection, written with step/lerp instead of ?: -- this codebase
+	// already hit a DXC lowering bug on vector ternaries (see NTMO_EncodeSRGB).
+	const float3 ToeSel = lerp(StraightColor, ToeColor, step(LogColor, ToeMatch));
+	const float3 ShoulderSel = lerp(StraightColor, ShoulderColor, step(ShoulderMatch, LogColor));
+
+	float3 T = saturate((LogColor - ToeMatch) / max(abs(ShoulderMatch - ToeMatch), 1.0e-6f));
+	const float Inverted = 1.0f - step(ShoulderMatch, ToeMatch);
+	T = lerp(T, 1.0f - T, Inverted);
+	T = (3.0f - 2.0f * T) * T * T;
+
+	float3 ToneColor = lerp(ToeSel, ShoulderSel, T);
+
+	// Post desaturate.
+	ToneColor = lerp(dot(ToneColor, AP1_RGB2Y), ToneColor, 0.93f);
+	return max(ToneColor, 0.0f);
+}
+
 // ---- Display -------------------------------------------------------------
 float NTMOMinNits;
 float NTMOMaxNits;
@@ -273,6 +361,17 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			NTMOColorCorrectionShadowsMax,
 			NTMOColorCorrectionHighlightsMin,
 			NTMOColorCorrectionHighlightsMax);
+
+		if (NTMOReferenceLut != 0)
+		{
+			// Unreal's own response: grading in AP1, then the film curve per channel.
+			// No plugin look (saturation, gamut compression, highlight desaturation,
+			// mid-grey reshaping, chroma compensation) -- those are the plugin's, and the
+			// entire point of this LUT is to record what Unreal would have produced.
+			const float3 Filmed = NTMO_UnrealFilmToneMap(ColorAP1);
+			RWOutputLUT[DispatchThreadId] = float4(max(0.0f, mul((float3x3)NTMOFromAP1, Filmed)), 1.0f);
+			return;
+		}
 
 		if (NTMOUnrealHueBehavior != 0)
 		{

@@ -115,6 +115,60 @@ static TAutoConsoleVariable<float> CVarNTMOGamma(
 	TEXT("Inverse gamma used for SDR output encoding.\n"),
 	ECVF_RenderThreadSafe);
 
+// ---------------------------------------------------------------------------
+// 1.1.10 low-frequency tonal reference (see NTMORatio.usf)
+//
+// On a dark interior the learned decode sits well above Unreal's film curve: measured
+// against the baked LUT the deviation is roughly +0.5 stops averaged over the frame and
+// more than +2 stops in the shadows, because Unreal's toe compresses the low end and the
+// decode's `lift` term does not. These four cvars expose the window that pulls the
+// decoder's LOW-frequency response back onto Unreal's while leaving every pixel's own
+// departure from its neighbourhood (the toe, the detail) alone.
+//
+// -1 on the strength / 0 on the enable means "follow the project settings", so shipping
+// behaviour is fixed and the overrides exist only so one editor session can A/B them.
+// ---------------------------------------------------------------------------
+static TAutoConsoleVariable<int32> CVarNTMOMatchLevel(
+	TEXT("r.NTMO.MatchLevel"),
+	-1,
+	TEXT("Match the decoder's low-frequency level to the project's own tone response.\n")
+	TEXT("-1: follow settings (default), 0: off, 1: on"),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOMatchLo(
+	TEXT("r.NTMO.MatchLo"),
+	-1000.0f,
+	TEXT("Lower edge of the allowed low-frequency window, in stops (default from settings)."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOMatchHi(
+	TEXT("r.NTMO.MatchHi"),
+	-1000.0f,
+	TEXT("Upper edge of the allowed low-frequency window, in stops (default from settings)."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOMatchStrength(
+	TEXT("r.NTMO.MatchStrength"),
+	-1.0f,
+	TEXT("0 leaves the decode untouched, 1 applies the full low-frequency trim (default from settings)."),
+	ECVF_RenderThreadSafe);
+
+// Diagnostic: render one of the two baked LUTs directly, bypassing the decode. 0 = normal,
+// 1 = the Unreal-reference LUT, 2 = the plugin's own LUT. The reference LUT is only a
+// measuring stick for the low-frequency pass, so the only way to find out whether it is an
+// honest model of Unreal is to render it and compare against Unreal's own output.
+static TAutoConsoleVariable<int32> CVarNTMODebugReference(
+	TEXT("r.NTMO.DebugReference"),
+	0,
+	TEXT("0: normal. 1: render the Unreal-reference LUT directly. 2: render the plugin LUT directly.\n")
+	TEXT("1 and 2 both bypass the learned decode, so they are exact A/B probes for the bake."),
+	ECVF_RenderThreadSafe);
+
+// Which baked response the low-frequency match measures the decode against.
+static TAutoConsoleVariable<int32> CVarNTMOMatchRef(
+	TEXT("r.NTMO.MatchRef"),
+	-1,
+	TEXT("Reference for the low-frequency match.\n")
+	TEXT("-1: follow settings (default), 0: the plugin's own LUT path, 1: Unreal's film-curve LUT"),
+	ECVF_RenderThreadSafe);
+
 extern int32 NTMO_GetRequestedEnable();
 
 // ---------------------------------------------------------------------------
@@ -230,6 +284,14 @@ public:
 		SHADER_PARAMETER(float, NTMOColorCorrectionShadowsMax)
 		SHADER_PARAMETER(float, NTMOColorCorrectionHighlightsMin)
 		SHADER_PARAMETER(float, NTMOColorCorrectionHighlightsMax)
+		// 1.1.10: bake Unreal's own response instead of the plugin's, for the
+		// low-frequency tonal reference. See NTMO_UnrealFilmToneMap in NTMOLutBake.usf.
+		SHADER_PARAMETER(int32, NTMOReferenceLut)
+		SHADER_PARAMETER(float, NTMOFilmSlope)
+		SHADER_PARAMETER(float, NTMOFilmToe)
+		SHADER_PARAMETER(float, NTMOFilmShoulder)
+		SHADER_PARAMETER(float, NTMOFilmBlackClip)
+		SHADER_PARAMETER(float, NTMOFilmWhiteClip)
 		// 1.1.8 step 1 - PLUMBING ONLY. Declared on both sides and deliberately never
 		// assigned: every value keeps its zero-initialised default and no shader code reads
 		// them yet. The point is to prove the parameter block binds without moving the 1.1.7
@@ -286,6 +348,12 @@ public:
 		SHADER_PARAMETER(int32, NTMOOutputDevice)
 		SHADER_PARAMETER(float, NTMOGamma)
 		SHADER_PARAMETER(float, NTMOOutputPeakLinear)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, NTMORatioLow)
+		SHADER_PARAMETER_SAMPLER(SamplerState, NTMORatioLowSampler)
+		SHADER_PARAMETER(int32, NTMORatioLowEnabled)
+		SHADER_PARAMETER(float, NTMORatioLo)
+		SHADER_PARAMETER(float, NTMORatioHi)
+		SHADER_PARAMETER(float, NTMORatioStrength)
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -299,6 +367,55 @@ public:
 };
 
 IMPLEMENT_GLOBAL_SHADER(FNTMOTonemapPS, "/NTMO/Private/NTMOTonemap.usf", "MainPS", SF_Pixel);
+
+// ---------------------------------------------------------------------------
+// 1.1.10: low-frequency tonal reference (see NTMORatio.usf for the derivation)
+//
+// One dispatch at 1/64 of the frame. It evaluates the decode and the Unreal-reference
+// LUT at the locally averaged colour of each 8x8 cell, so the ratio it stores is the
+// decoder's LOW-frequency response, not a per-pixel one. The tonemapper consumes it as a
+// smooth gain, which is the only way to remove "the whole image is brightened" without
+// also removing "the shadows were opened" -- a per-pixel clamp cannot tell them apart,
+// which is exactly why the two 1.1.9 attempts failed.
+// ---------------------------------------------------------------------------
+class FNTMORatioLowCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FNTMORatioLowCS);
+	SHADER_USE_PARAMETER_STRUCT(FNTMORatioLowCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		// The view buffer is bound only for View.OneOverPreExposure, which is the same
+		// value the tonemap pass reads; passing it by hand would risk a silent divergence
+		// the moment either pass changed its exposure contract.
+		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, NTMOSceneColor)
+		SHADER_PARAMETER_SAMPLER(SamplerState, NTMOSceneColorSampler)
+		SHADER_PARAMETER(FVector4f, NTMOSceneRect)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, NTMOBloom)
+		SHADER_PARAMETER_SAMPLER(SamplerState, NTMOBloomSampler)
+		SHADER_PARAMETER(FVector4f, NTMOBloomRect)
+		SHADER_PARAMETER(float, NTMOBloomScale)
+		SHADER_PARAMETER(FVector3f, NTMOSceneColorTint)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D, NTMOLut)
+		SHADER_PARAMETER_SAMPLER(SamplerState, NTMOLutSampler)
+		SHADER_PARAMETER(float, NTMOLutScale)
+		SHADER_PARAMETER(float, NTMOLutOffset)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, LLFImage)
+		SHADER_PARAMETER_SAMPLER(SamplerState, LLFImageSampler)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, NTMOEyeAdaptationBuffer)
+		SHADER_PARAMETER(int32, NTMOApplyExposure)
+		SHADER_PARAMETER(float, NTMOOutputPeakLinear)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWNTMORatioLow)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return true;
+	}
+};
+
+IMPLEMENT_GLOBAL_SHADER(FNTMORatioLowCS, "/NTMO/Private/NTMORatio.usf", "MainCS_RatioLow", SF_Compute);
 
 // ---------------------------------------------------------------------------
 // Local operator shaders (guide gain + half-resolution Laplacian pyramid)
@@ -773,7 +890,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 	// uploaded into that buffer instead.
 	FRDGBufferRef KnotsBuffer = nullptr;
 
-	auto BakeLut = [&](FRDGBufferRef InKnots)
+	auto BakeLut = [&](FRDGBufferRef InKnots, FRDGTextureRef OutLut, int32 bReference)
 	{
 		FNTMOLutBakeCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FNTMOLutBakeCS::FParameters>();
 		PassParameters->CurveKnots01 = FVector4f(
@@ -826,14 +943,18 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			const bool bExpandGamut = (GamutCVar < 0)
 				? GetDefault<UNTMOSettings>()->bMatchUnrealGamutExpansion
 				: (GamutCVar != 0);
-			PassParameters->NTMOExpandGamut = bExpandGamut ? PP.ExpandGamut : 0.0f;
+			// The reference LUT records what UNREAL would render, so it always takes the
+			// project's real ExpandGamut and grading even when the plugin's own path has
+			// them switched off -- that is the whole point of measuring against it.
+			PassParameters->NTMOExpandGamut = (bExpandGamut || bReference != 0) ? PP.ExpandGamut : 0.0f;
+			PassParameters->NTMOReferenceLut = bReference;
 
 			auto ToV4f = [](const FVector4& V)
 			{
 				return FVector4f((float)V.X, (float)V.Y, (float)V.Z, (float)V.W);
 			};
 
-			if (bGrading)
+			if (bGrading || bReference != 0)
 			{
 				PassParameters->NTMOToAP1 = GNTMOToAP1;
 				PassParameters->NTMOFromAP1 = GNTMOFromAP1;
@@ -924,10 +1045,19 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			// nothing for a neutral project and needs no switch.
 			PassParameters->NTMOWhiteTemp = FMath::Clamp(PP.WhiteTemp, 1000.0f, 20000.0f);
 			PassParameters->NTMOWhiteTint = FMath::Clamp(PP.WhiteTint, -1.0f, 1.0f);
+
+			// Unreal's film curve, exactly as the volume resolves it. 0.90 / 0.575 on this
+			// project against the engine's 0.88 / 0.55 -- a difference large enough that the
+			// raw decode lands 0.5 stops above Unreal across the frame.
+			PassParameters->NTMOFilmSlope = FMath::Max(PP.FilmSlope, 0.01f);
+			PassParameters->NTMOFilmToe = FMath::Clamp(PP.FilmToe, 0.0f, 1.0f);
+			PassParameters->NTMOFilmShoulder = FMath::Clamp(PP.FilmShoulder, 0.0f, 1.0f);
+			PassParameters->NTMOFilmBlackClip = FMath::Clamp(PP.FilmBlackClip, 0.0f, 1.0f);
+			PassParameters->NTMOFilmWhiteClip = FMath::Clamp(PP.FilmWhiteClip, 0.0f, 1.0f);
 		}
 
 		PassParameters->NTMOLutSize = LutSize;
-		PassParameters->RWOutputLUT = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(LutTexture));
+		PassParameters->RWOutputLUT = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(OutLut));
 
 		const int32 GroupCount = FMath::DivideAndRoundUp(LutSize, 4);
 		const FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(View.GetFeatureLevel());
@@ -1425,7 +1555,116 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			Defaults, sizeof(Defaults), ERDGInitialDataFlags::None);
 	}
 
-	BakeLut(KnotsBuffer);
+	BakeLut(KnotsBuffer, LutTexture, 0);
+
+	// ---- Low-frequency tonal reference (1.1.10) --------------------------
+	// Runs last because it needs three things produced above: this project's grading
+	// parameters, the LLF reconstruction the decode consumes, and a second LUT baked with
+	// Unreal's own film curve instead of the plugin's learned one -- that second LUT is
+	// the reference. Only the decode path can deviate from Unreal, so there is nothing to
+	// measure when the LLF blend is off.
+	const UNTMOSettings* MatchSettings = GetDefault<UNTMOSettings>();
+	const int32 MatchOverride = CVarNTMOMatchLevel.GetValueOnRenderThread();
+	bool bMatchLevel = (MatchOverride < 0)
+		? MatchSettings->bMatchUnrealTonalLevel
+		: (MatchOverride != 0);
+	bMatchLevel = bMatchLevel && UseLLF;
+
+	float MatchLo = MatchSettings->MatchWindowLoStops;
+	float MatchHi = MatchSettings->MatchWindowHiStops;
+	float MatchStrength = MatchSettings->MatchStrength;
+	{
+		const float LoOverride = CVarNTMOMatchLo.GetValueOnRenderThread();
+		const float HiOverride = CVarNTMOMatchHi.GetValueOnRenderThread();
+		const float StrengthOverride = CVarNTMOMatchStrength.GetValueOnRenderThread();
+		if (LoOverride != -1000.0f) { MatchLo = LoOverride; }
+		if (HiOverride != -1000.0f) { MatchHi = HiOverride; }
+		if (StrengthOverride >= 0.0f) { MatchStrength = StrengthOverride; }
+	}
+	// A degenerate window (Lo > Hi) would make clamp() undefined; enforce the ordering.
+	if (MatchLo > MatchHi)
+	{
+		const float Swap = MatchLo;
+		MatchLo = MatchHi;
+		MatchHi = Swap;
+	}
+
+	FRDGTextureRef RatioLowTexture = SceneColor.Texture;
+	FIntPoint RatioLowExtent(1, 1);
+	// Diagnostic probe: `r.NTMO.DebugReference 1` renders the reference LUT even when the
+	// match itself is off, so the reference can be validated against Unreal on its own.
+	const int32 DebugReference = CVarNTMODebugReference.GetValueOnRenderThread();
+	const int32 RefOverride = CVarNTMOMatchRef.GetValueOnRenderThread();
+	const bool bRefUnreal = (RefOverride < 0)
+		? MatchSettings->bMatchAgainstUnrealCurve
+		: (RefOverride != 0);
+	FRDGTextureRef ReferenceLutTexture = LutTexture;
+	if ((bMatchLevel && bRefUnreal) || DebugReference == 1)
+	{
+		// Unreal's response, baked once per frame from the same grading parameters and the
+		// curve the post process volume actually resolves to. 33^3 texels of pure maths --
+		// the same cost as the plugin LUT that was just baked above.
+		ReferenceLutTexture = GraphBuilder.CreateTexture(LutDesc, TEXT("NTMO.ReferenceLUT"));
+		BakeLut(KnotsBuffer, ReferenceLutTexture, 1);
+	}
+
+	if (bMatchLevel)
+	{
+		const FIntPoint SrcSize = SceneColor.ViewRect.Size();
+		RatioLowExtent = FIntPoint(FMath::Max(1, SrcSize.X / 8), FMath::Max(1, SrcSize.Y / 8));
+
+		FRDGTextureRef RatioTex = GraphBuilder.CreateTexture(
+			FRDGTextureDesc::Create2D(RatioLowExtent, PF_FloatRGBA, FClearValueBinding::None,
+				TexCreate_ShaderResource | TexCreate_UAV),
+			TEXT("NTMO.RatioLow"));
+
+		// (minX, minY, sizeX, sizeY) in texture UV, exactly like AddNTMOLLF does it.
+		auto RectOf = [](const FScreenPassTexture& T)
+		{
+			const FIntPoint E = T.Texture->Desc.Extent;
+			return FVector4f(
+				float(T.ViewRect.Min.X) / float(E.X),
+				float(T.ViewRect.Min.Y) / float(E.Y),
+				float(T.ViewRect.Width()) / float(E.X),
+				float(T.ViewRect.Height()) / float(E.Y));
+		};
+
+		FNTMORatioLowCS::FParameters* RatioParams = GraphBuilder.AllocParameters<FNTMORatioLowCS::FParameters>();
+		RatioParams->View = View.ViewUniformBuffer;
+		RatioParams->NTMOSceneColor = SceneColor.Texture;
+		RatioParams->NTMOSceneColorSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+		RatioParams->NTMOSceneRect = RectOf(SceneColor);
+		RatioParams->NTMOBloom = Bloom.IsValid() ? Bloom.Texture : SceneColor.Texture;
+		RatioParams->NTMOBloomSampler = RatioParams->NTMOSceneColorSampler;
+		RatioParams->NTMOBloomRect = Bloom.IsValid() ? RectOf(Bloom) : RatioParams->NTMOSceneRect;
+		RatioParams->NTMOBloomScale = Bloom.IsValid() ? CVarNTMOBloomScale.GetValueOnRenderThread() : 0.0f;
+		{
+			const FLinearColor& Tint = View.FinalPostProcessSettings.SceneColorTint;
+			RatioParams->NTMOSceneColorTint = FVector3f(Tint.R, Tint.G, Tint.B);
+		}
+		RatioParams->NTMOLut = bRefUnreal ? ReferenceLutTexture : LutTexture;
+		RatioParams->NTMOLutSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+		RatioParams->NTMOLutScale = (float)(LutSize - 1) / (float)LutSize;
+		RatioParams->NTMOLutOffset = 0.5f / (float)LutSize;
+		RatioParams->LLFImage = LLFResult;
+		RatioParams->LLFImageSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+		RatioParams->NTMOEyeAdaptationBuffer = GraphBuilder.CreateSRV(EyeAdaptationBuffer);
+		RatioParams->NTMOApplyExposure = 1;
+		RatioParams->NTMOOutputPeakLinear = Ctx.bHDREnabled
+			? FMath::Clamp(Ctx.MaxLuminanceNits / 100.0f, 0.01f, 100.0f)
+			: 1.0f;
+		RatioParams->RWNTMORatioLow = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(RatioTex));
+
+		TShaderMapRef<FNTMORatioLowCS> RatioShader(GetGlobalShaderMap(View.GetFeatureLevel()));
+		FComputeShaderUtils::AddPass(
+			GraphBuilder,
+			RDG_EVENT_NAME("NTMO::RatioLow(%dx%d)", RatioLowExtent.X, RatioLowExtent.Y),
+			RatioShader,
+			RatioParams,
+			FComputeShaderUtils::GetGroupCount(RatioLowExtent, 8));
+
+		RatioLowTexture = RatioTex;
+	}
 
 	// ---- Final tonemap pass ----------------------------------------------
 
@@ -1464,6 +1703,27 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		PassParameters->NTMOOutputPeakLinear = Ctx.bHDREnabled
 			? FMath::Clamp(Ctx.MaxLuminanceNits / 100.0f, 0.01f, 100.0f)
 			: 1.0f;
+		// Only meaningful on the SDR decode path; the HDR branch has no such deviation
+		// (it applies the network's own stop offset before the encode instead).
+		const int32 ShaderOutputDevice = OutputDeviceToShaderValue(Ctx.OutputDevice);
+		const bool bRatioApplied = bMatchLevel
+			&& (ShaderOutputDevice != 3) && (ShaderOutputDevice != 4);
+		PassParameters->NTMORatioLow = RatioLowTexture;
+		PassParameters->NTMORatioLowSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+		PassParameters->NTMORatioLowEnabled = (bRatioApplied && MatchStrength > 0.0f) ? 1 : 0;
+		PassParameters->NTMORatioLo = MatchLo;
+		PassParameters->NTMORatioHi = MatchHi;
+		PassParameters->NTMORatioStrength = FMath::Clamp(MatchStrength, 0.0f, 1.0f);
+
+		// Diagnostic override, see r.NTMO.DebugReference. Both values bypass the decode, so
+		// the capture is the LUT itself and the comparison against Unreal is exact.
+		if (DebugReference != 0)
+		{
+			PassParameters->NTMOLut = (DebugReference == 1) ? ReferenceLutTexture : LutTexture;
+			PassParameters->LLFMix = 0.0f;
+			PassParameters->NTMORatioLowEnabled = 0;
+		}
+
 		PassParameters->RenderTargets[0] = FRenderTargetBinding(Output.Texture, Output.LoadAction);
 
 		const FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(View.GetFeatureLevel());

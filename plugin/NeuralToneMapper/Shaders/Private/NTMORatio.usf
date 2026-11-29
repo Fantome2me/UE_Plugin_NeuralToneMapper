@@ -1,0 +1,156 @@
+// Copyright (c) 2026. All Rights Reserved.
+//
+// Low-frequency tonal reference (NTM 1.1.10).
+//
+// THE PROBLEM THIS SOLVES
+// -----------------------
+// The 1.1.7 decode is not a tone curve, it is a learned pointwise map. On a bright
+// outdoor scene it lands close to what Unreal's film curve does, but the same map on a
+// dark interior sits 0.5 stops above Unreal on average and more than 2 stops above it
+// in the shadows -- because Unreal's film curve has a hard toe (FilmToe 0.575 on this
+// project) and compresses the low end hard, while the decode's `lift` term is a plain
+// per-pixel multiplier that brightens everything below 0.75 display luminance.
+//
+// That is the whole complaint: "overall brightening" and "local shadow lift" are not
+// the same operation, and a per-pixel window cannot separate them -- it scales both at
+// once, which is what made 1.1.9's two clamping attempts either useless or a wash-out.
+//
+// THE SEPARATION
+// --------------
+// For every pixel there is a ratio
+//
+//     r = lum(decode(scene)) / lum(unreal_reference(scene))
+//
+// where `unreal_reference` is the very same 3D LUT the plugin bakes from the project's
+// own post process settings (white balance -> gamut expansion -> ColorCorrectAll ->
+// film curve). So r == 1 means "at this colour the plugin already agrees with Unreal".
+// Everything r != 1 is plugin-only deviation.
+//
+// This pass measures r on an 1/8-resolution grid, where every sample is the decode
+// evaluated at the colour of a whole 8x8 neighbourhood. That makes the result the
+// LOW-FREQUENCY response of the decoder: a global level plus broad regional trends.
+// The tonemapper then pulls only that low-frequency part back into a window and leaves
+// every pixel's own deviation from its neighbourhood -- the toe, the detail, the local
+// contrast -- untouched. One line does it:
+//
+//     decoded *= exp2(clamp(rLow, lo, hi) - rLow);
+//
+// The term in brackets is zero wherever the low-frequency response is already inside
+// the window, so a scene the plugin handles well is bit-identical to 1.1.9. Where it
+// is outside, the correction is a smooth gain that varies over ~8-pixel neighbourhoods,
+// i.e. an exposure trim, not a per-pixel op -- which is precisely the distinction a
+// per-pixel clamp could not express.
+//
+// Cost: one dispatch at 1/64 the pixel count, four bilinear scene taps, one LLF tap and
+// one LUT tap per thread. No full-resolution pass is added.
+
+#include "NTMOCommon.ush"
+#include "NTMO117Decode.ush"
+
+Texture2D NTMOSceneColor;
+SamplerState NTMOSceneColorSampler;
+// xy = view rect minimum in texture UV, zw = view rect size in texture UV.
+float4 NTMOSceneRect;
+
+Texture2D NTMOBloom;
+SamplerState NTMOBloomSampler;
+float4 NTMOBloomRect;
+float NTMOBloomScale;
+float3 NTMOSceneColorTint;
+
+Texture3D NTMOLut;
+SamplerState NTMOLutSampler;
+float NTMOLutScale;
+float NTMOLutOffset;
+
+// Learned reconstruction from the LLF network. Sampled in view-space UV, like the
+// tonemapper does; `LLFRect` is kept for parity with that pass and documents why.
+Texture2D LLFImage;
+SamplerState LLFImageSampler;
+
+StructuredBuffer<float4> NTMOEyeAdaptationBuffer;
+int NTMOApplyExposure;
+
+float NTMOOutputPeakLinear;
+
+// xyz = log2( decode / reference ) per channel, w = the reference's luminance for that cell.
+RWTexture2D<float4> RWNTMORatioLow;
+
+#define NTMO_RATIO_GROUP 8
+
+[numthreads(NTMO_RATIO_GROUP, NTMO_RATIO_GROUP, 1)]
+void MainCS_RatioLow(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint W, H;
+	RWNTMORatioLow.GetDimensions(W, H);
+	if (DispatchThreadId.x >= W || DispatchThreadId.y >= H)
+	{
+		return;
+	}
+
+	// Normalised position inside the view rect; 1/8 of a texel here is 1 full-res texel.
+	const float2 UV = (float2(DispatchThreadId.xy) + 0.5f) * float2(1.0f / W, 1.0f / H);
+
+	// 4 bilinear taps laid out as a 2x2 grid of 4x4 boxes = one 8x8 box over the cell
+	// this thread owns. Point sampling a single texel would let a specular highlight
+	// drive the whole 8x8 region's reference.
+	//
+	// The offsets are a static table rather than `float2((i & 1) ? 1 : -1, ...)` because
+	// this codebase already hit a cross-compiler bug on vector ternaries (see the note on
+	// NTMO_EncodeSRGB): DXC lowers them into select(scalar, float3, float3) and rejects it.
+	static const float2 kQuadOffsets[4] = {
+		float2(-1.0f, -1.0f), float2(1.0f, -1.0f), float2(-1.0f, 1.0f), float2(1.0f, 1.0f) };
+	const float2 CellUV = NTMOSceneRect.zw * float2(1.0f / W, 1.0f / H);
+	const float2 Quad = CellUV * 0.25f;
+	const float2 Centre = NTMOSceneRect.xy + NTMOSceneRect.zw * UV;
+	float3 SceneColour = 0.0f;
+	[unroll] for (int i = 0; i < 4; ++i)
+	{
+		SceneColour += NTMOSceneColor.SampleLevel(NTMOSceneColorSampler,
+			Centre + kQuadOffsets[i] * Quad, 0).rgb;
+	}
+	SceneColour *= 0.25f;
+
+	// Bloom is added before exposure exactly as in PostProcessTonemap.usf:523-526, and
+	// with the same "BloomIntensity is already inside the convolution" contract.
+	const float2 BloomCentre = NTMOBloomRect.xy + NTMOBloomRect.zw * UV;
+	const float3 BloomColour = NTMOBloom.SampleLevel(NTMOBloomSampler, BloomCentre, 0).rgb * NTMOBloomScale;
+
+	float Exposure = 1.0f;
+	if (NTMOApplyExposure != 0)
+	{
+		Exposure = View.OneOverPreExposure * NTMOEyeAdaptationBuffer[0].x;
+	}
+
+	const float3 LinearColor = max(SceneColour * NTMOSceneColorTint + BloomColour, 0.0f) * Exposure;
+
+	const float4 Reconstruction = LLFImage.SampleLevel(LLFImageSampler, UV, 0);
+	const float3 Decoded = max(NTMO117Decode(LinearColor, Reconstruction.rgb), 0.0f);
+
+	// The LUT already stores linear display values (the encode happens after tone
+	// mapping), so this is a direct comparison in the same domain as the decode.
+	const float3 LutUVW = saturate(NTMO_LinearToLutIndex(LinearColor)) * NTMOLutScale + NTMOLutOffset;
+	const float3 Reference = min(max(NTMOLut.SampleLevel(NTMOLutSampler, LutUVW, 0).rgb, 0.0f),
+		NTMOOutputPeakLinear);
+
+	const float3 LumaWeights = float3(0.2126f, 0.7152f, 0.0722f);
+	const float ReferenceY = dot(Reference, LumaWeights);
+
+	// PER CHANNEL, not luminance only.
+	//
+	// A scalar gain can only fix a level error. The decode also carries a colour error --
+	// measured against Unreal on the Underground interior it renders b* +5.1 where Unreal
+	// renders b* -0.1, a visible yellow cast, and its chroma is 6.05 against Unreal's 4.74
+	// -- and a scalar cannot touch either. Storing the ratio per channel turns the same
+	// low-frequency correction into a per-channel gain, which fixes level, hue and
+	// saturation in one operation while leaving every pixel's own departure from its
+	// neighbourhood (real local colour variation) alone.
+	//
+	// Alpha carries the reference's luminance for that cell. The tonemapper uses it to fade
+	// the correction out over near-black cells: there, a division by a reference that is
+	// essentially zero would produce an enormous ratio and crush the toe that 1.1.7 added
+	// precisely to keep those cells from going black.
+	const float3 SafetyFloor = 1.0e-5f;
+	const float3 Ratio = log2(max(Decoded, SafetyFloor) / max(Reference, SafetyFloor));
+	RWNTMORatioLow[DispatchThreadId.xy] = float4(clamp(Ratio, -6.0f, 6.0f), ReferenceY);
+}
