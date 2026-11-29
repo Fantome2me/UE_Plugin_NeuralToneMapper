@@ -182,7 +182,7 @@ static TAutoConsoleVariable<float> CVarNTMOMatchRefContrast(
 // for a new Main_Level one (shadows lifted, micro-contrast down 23%: detail std 0.0175 -> 0.0134).
 static TAutoConsoleVariable<int32> CVarNTMOExactReference(
 	TEXT("r.NTMO.ExactReference"),
-	0,
+	1,
 	TEXT("1: bake the reference LUT with the engine's FilmToneMap() from TonemapCommon.ush.\n")
 	TEXT("0 (default): the 1.1.12 hand-written port plus its calibrated contrast correction.\n")
 	TEXT("1 is the better model on Lvl_ThirdPerson (-0.51 -> -0.00 st level error) and the worse\n")
