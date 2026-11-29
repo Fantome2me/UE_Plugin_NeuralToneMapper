@@ -1,4 +1,4 @@
-﻿// Copyright (c) 2026. All Rights Reserved.
+// Copyright (c) 2026. All Rights Reserved.
 //
 // Low-frequency tonal reference (NTM 1.1.10).
 //
@@ -78,6 +78,14 @@ int NTMODebugRatio;
 
 // xyz = log2( decode / reference ) per channel, w = the reference's luminance for that cell.
 RWTexture2D<float4> RWNTMORatioLow;
+
+/**
+ * Per-cell log2 luminance of exactly the colour the tone curve sees, for the local exposure
+ * base layer. Written here because this pass already builds that colour (tint, vignette,
+ * bloom, exposure) at the right resolution, so the base layer costs one extra store rather
+ * than a whole extra pass over the scene.
+ */
+RWTexture2D<float> RWNTMOLogLum;
 
 #define NTMO_RATIO_GROUP 8
 
@@ -171,5 +179,9 @@ void MainCS_RatioLow(uint3 DispatchThreadId : SV_DispatchThreadID)
 		Ratio = (NTMODebugRatio > 0) ? float3(3.0f, 3.0f, 3.0f) : float3(-3.0f, -3.0f, -3.0f);
 	}
 	RWNTMORatioLow[DispatchThreadId.xy] = float4(clamp(Ratio, -6.0f, 6.0f), ReferenceY);
+
+	// Same colour, luminance only, in log2 -- the base layer for local exposure.
+	const float SceneY = dot(max(LinearColor, 0.0f), LumaWeights);
+	RWNTMOLogLum[DispatchThreadId.xy] = log2(max(SceneY, 1.0e-6f));
 }
 

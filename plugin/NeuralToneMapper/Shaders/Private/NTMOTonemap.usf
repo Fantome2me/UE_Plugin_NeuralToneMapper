@@ -92,6 +92,13 @@ float3 NTMOSceneColorTint;
 int NTMOApplyExposure;
 /** Diagnostic: multiplies the exposure this pass applies (r.NTMO.ExposureScale). */
 float NTMOExposureScale = 1.0f;
+/** Local exposure: the base layer, the two contrast scales and the middle grey it pivots on. */
+Texture2D<float> NTMOLocalExposureBase;
+SamplerState NTMOLocalExposureBaseSampler;
+int NTMOLocalExposureEnabled;
+float NTMOLocalExposureHighlightScale;
+float NTMOLocalExposureShadowScale;
+float NTMOLocalExposureMiddleGrey;
 Texture2D LLFImage;
 float4 LLFRect;
 float LLFMix;
@@ -258,7 +265,34 @@ void MainPS(
 	LinearColor *= NTMO_VignetteMask(TextureUV, NTMOVignetteIntensity, NTMOVignetteAspect);
 	LinearColor = max(LinearColor, 0.0f) * Exposure;
 
-	// ---- Scene-referred local exposure (pre-curve) -------------------------
+	// ---- Local exposure (Unreal's bilateral-grid stage, approximated) --------
+	// PostProcessTonemap.usf:419-423 multiplies the scene by a per-pixel exposure derived from
+	// a base layer and a detail layer, and this plugin has never reproduced it -- which is a
+	// real, project-active gap: this project turns it on by setting the contrast scales to
+	// 0.8 in DefaultEngine.ini, and it is worth +0.41 stops of level on Main_Level alone.
+	//
+	// The formula is CalculateLogLocalExposure (PostProcessHistogramCommon.ush:279) with the
+	// detail term kept at full strength, which is what LocalExposure_DetailStrength = 1 means.
+	float3 LocalExposureApplied = LinearColor;
+	if (NTMOLocalExposureEnabled != 0)
+	{
+		const float SceneY = dot(max(LinearColor, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
+		const float LogLum = log2(max(SceneY, 1.0e-6f));
+		const float Base = NTMOLocalExposureBase.SampleLevel(NTMOLocalExposureBaseSampler,
+			TextureUV, 0).r;
+		const float MG = NTMOLocalExposureMiddleGrey;
+
+		float BaseCentered = Base - MG;
+		const float ContrastScale = BaseCentered > 0.0f
+			? NTMOLocalExposureHighlightScale : NTMOLocalExposureShadowScale;
+		// Detail is carried through untouched, so the low-frequency part is all that moves.
+		// With DetailStrength = 1 the whole expression collapses to a pull of the base layer
+		// toward the middle grey -- no detail loss, no halo amplification of the detail term.
+		const float DetailLogLum = LogLum - Base;
+		const float LogLocalLum = MG + BaseCentered * ContrastScale + DetailLogLum;
+		LocalExposureApplied = LinearColor * exp2(LogLocalLum - LogLum);
+	}
+	LinearColor = LocalExposureApplied;
 	// Applied to scene luminance BEFORE the tone curve, because that is what a local
 	// exposure physically is. Being pre-curve also means the curve's steep toe amplifies
 	// the lift, which is what makes shadows visibly open -- the v1.0.2/1.0.3 design put

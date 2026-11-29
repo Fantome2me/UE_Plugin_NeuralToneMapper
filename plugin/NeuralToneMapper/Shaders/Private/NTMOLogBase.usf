@@ -1,0 +1,58 @@
+// Copyright (c) 2026. All Rights Reserved.
+//
+// Local exposure base layer.
+//
+// Unreal's local exposure (PostProcessHistogramCommon.ush:279) splits the image into a BASE
+// layer and a DETAIL layer, compresses only the base, and adds the detail back untouched. The
+// base is a low-frequency field, which is what this pass approximates: a wide box blur of the
+// per-cell log luminance that NTMORatio.usf stores.
+//
+// WHY A BLUR AND NOT A BILATERAL GRID
+// ----------------------------------
+// The engine builds its base from a bilateral grid -- edge preserving, so a bright object and
+// the dark wall behind it do not bleed into each other. A plain blur DOES bleed, which is the
+// classic halo failure of this family of algorithms. So this is the part that has to be
+// checked against Unreal rather than assumed: the base radius is a cvar, the whole stage is
+// off by default, and it only ships enabled if the measured error on both real maps improves.
+
+#include "NTMOCommon.ush"
+
+Texture2D<float> NTMOLogLum;
+SamplerState NTMOLogLumSampler;
+RWTexture2D<float> RWNTMOLogBase;
+
+/** Radius in cells. One cell is 8 full-resolution pixels, so 4 is a 64 pixel radius. */
+int NTMOLogBaseRadius;
+
+#define NTMO_LOGBASE_GROUP 8
+
+[numthreads(NTMO_LOGBASE_GROUP, NTMO_LOGBASE_GROUP, 1)]
+void MainCS_LogBase(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint W, H;
+	RWNTMOLogBase.GetDimensions(W, H);
+	if (DispatchThreadId.x >= W || DispatchThreadId.y >= H)
+	{
+		return;
+	}
+
+	const int2 P = int2(DispatchThreadId.xy);
+	const int R = max(NTMOLogBaseRadius, 0);
+
+	// Separable would be two passes and two dispatches; at 1/8 resolution a single 2D box of
+	// radius 4 is 81 taps over a 240x135 grid, which is cheaper than the extra pass adds in
+	// complexity here.
+	float Sum = 0.0f;
+	float Count = 0.0f;
+	[loop] for (int dy = -R; dy <= R; ++dy)
+	{
+		[loop] for (int dx = -R; dx <= R; ++dx)
+		{
+			const int2 Q = clamp(P + int2(dx, dy), int2(0, 0), int2((int)W - 1, (int)H - 1));
+			Sum += NTMOLogLum.Load(int3(Q, 0));
+			Count += 1.0f;
+		}
+	}
+
+	RWNTMOLogBase[P] = Sum / max(Count, 1.0f);
+}

@@ -1,4 +1,4 @@
-// Copyright (c) 2026. All Rights Reserved.
+﻿// Copyright (c) 2026. All Rights Reserved.
 
 #include "NTMORenderer.h"
 #include "Async/Async.h"
@@ -160,6 +160,20 @@ static TAutoConsoleVariable<float> CVarNTMOWhiteTint(
 	TEXT("r.NTMO.WhiteTint"),
 	-1000.0f,
 	TEXT("Override the white balance tint. -1000 follows the volume."),
+	ECVF_RenderThreadSafe);
+// Unreal's local exposure: the engine turns it on whenever a project changes either contrast
+// scale from 1, which this project does in DefaultEngine.ini.
+static TAutoConsoleVariable<int32> CVarNTMOLocalExposure(
+	TEXT("r.NTMO.LocalExposure"),
+	0,
+	TEXT("Reproduce Unreal's local exposure (the bilateral-grid stage it applies before the\n")
+	TEXT("tone curve). 0 until the box-blur approximation measures better than doing nothing;\n")
+	TEXT("1 enables it."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<int32> CVarNTMOLocalExposureRadius(
+	TEXT("r.NTMO.LocalExposureRadius"),
+	4,
+	TEXT("Base-layer blur radius in 1/8-resolution cells (4 == 32 full-resolution pixels)."),
 	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOExposureScale(
 	TEXT("r.NTMO.ExposureScale"),
@@ -596,6 +610,12 @@ public:
 		SHADER_PARAMETER(FVector3f, NTMOSceneColorTint)
 		SHADER_PARAMETER(int32, NTMOApplyExposure)
 		SHADER_PARAMETER(float, NTMOExposureScale)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, NTMOLocalExposureBase)
+		SHADER_PARAMETER_SAMPLER(SamplerState, NTMOLocalExposureBaseSampler)
+		SHADER_PARAMETER(int32, NTMOLocalExposureEnabled)
+		SHADER_PARAMETER(float, NTMOLocalExposureHighlightScale)
+		SHADER_PARAMETER(float, NTMOLocalExposureShadowScale)
+		SHADER_PARAMETER(float, NTMOLocalExposureMiddleGrey)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, NTMOSceneColor)
 		SHADER_PARAMETER_SAMPLER(SamplerState, NTMOSceneColorSampler)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, NTMOBloom)
@@ -702,6 +722,7 @@ public:
 		SHADER_PARAMETER(float, NTMOOutputPeakLinear)
 		SHADER_PARAMETER(int32, NTMODebugRatio)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWNTMORatioLow)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, RWNTMOLogLum)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -711,6 +732,29 @@ public:
 };
 
 IMPLEMENT_GLOBAL_SHADER(FNTMORatioLowCS, "/NTMO/Private/NTMORatio.usf", "MainCS_RatioLow", SF_Compute);
+
+// Local exposure base layer: a wide box blur of the per-cell log luminance the ratio pass
+// stores, approximating the engine's bilateral grid. See NTMOLogBase.usf.
+class FNTMOLogBaseCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FNTMOLogBaseCS);
+	SHADER_USE_PARAMETER_STRUCT(FNTMOLogBaseCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, NTMOLogLum)
+		SHADER_PARAMETER_SAMPLER(SamplerState, NTMOLogLumSampler)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, RWNTMOLogBase)
+		SHADER_PARAMETER(int32, NTMOLogBaseRadius)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return true;
+	}
+};
+
+IMPLEMENT_GLOBAL_SHADER(FNTMOLogBaseCS, "/NTMO/Private/NTMOLogBase.usf", "MainCS_LogBase", SF_Compute);
 
 // ---------------------------------------------------------------------------
 // 1.1.12: illumination map (see NTMOLightMap.usf for why luminance alone cannot
@@ -825,6 +869,12 @@ public:
 		SHADER_PARAMETER(float, NTMOStrengthScale)
 		SHADER_PARAMETER(float, NTMODetailMix)
 		SHADER_PARAMETER(float, NTMOExposureScale)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, NTMOLocalExposureBase)
+		SHADER_PARAMETER_SAMPLER(SamplerState, NTMOLocalExposureBaseSampler)
+		SHADER_PARAMETER(int32, NTMOLocalExposureEnabled)
+		SHADER_PARAMETER(float, NTMOLocalExposureHighlightScale)
+		SHADER_PARAMETER(float, NTMOLocalExposureShadowScale)
+		SHADER_PARAMETER(float, NTMOLocalExposureMiddleGrey)
 		SHADER_PARAMETER(float, NTMOShadowBoost)
 		SHADER_PARAMETER(float, NTMOClampStops)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float2>, RWNTMOCorrection)
@@ -2179,6 +2229,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 	}
 
 	FRDGTextureRef RatioLowTexture = SceneColor.Texture;
+	FRDGTextureRef LocalExposureBaseTexture = nullptr;
 	FIntPoint RatioLowExtent(1, 1);
 	// Diagnostic probe: `r.NTMO.DebugReference 1` renders the reference LUT even when the
 	// match itself is off, so the reference can be validated against Unreal on its own.
@@ -2208,6 +2259,19 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			FRDGTextureDesc::Create2D(RatioLowExtent, PF_FloatRGBA, FClearValueBinding::None,
 				TexCreate_ShaderResource | TexCreate_UAV),
 			TEXT("NTMO.RatioLow"));
+
+		// Local exposure base layer. The ratio pass writes the per-cell log luminance it
+		// already had to compute; the blur below turns that into the low-frequency field the
+		// local exposure formula compresses.
+		const bool bLocalExposure = CVarNTMOLocalExposure.GetValueOnRenderThread() != 0;
+		FRDGTextureRef LogLumTex = GraphBuilder.CreateTexture(
+			FRDGTextureDesc::Create2D(RatioLowExtent, PF_R32_FLOAT, FClearValueBinding::None,
+				TexCreate_ShaderResource | TexCreate_UAV),
+			TEXT("NTMO.LocalLogLum"));
+		FRDGTextureRef LogBaseTex = GraphBuilder.CreateTexture(
+			FRDGTextureDesc::Create2D(RatioLowExtent, PF_R32_FLOAT, FClearValueBinding::None,
+				TexCreate_ShaderResource | TexCreate_UAV),
+			TEXT("NTMO.LocalLogBase"));
 
 		// (minX, minY, sizeX, sizeY) in texture UV, exactly like AddNTMOLLF does it.
 		auto RectOf = [](const FScreenPassTexture& T)
@@ -2246,6 +2310,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			? FMath::Clamp(Ctx.MaxLuminanceNits / 100.0f, 0.01f, 100.0f)
 			: 1.0f;
 		RatioParams->RWNTMORatioLow = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(RatioTex));
+		RatioParams->RWNTMOLogLum = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(LogLumTex));
 
 		TShaderMapRef<FNTMORatioLowCS> RatioShader(GetGlobalShaderMap(View.GetFeatureLevel()));
 		FComputeShaderUtils::AddPass(
@@ -2256,6 +2321,23 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			FComputeShaderUtils::GetGroupCount(RatioLowExtent, 8));
 
 		RatioLowTexture = RatioTex;
+
+		if (bLocalExposure)
+		{
+			FNTMOLogBaseCS::FParameters* BlurParams = GraphBuilder.AllocParameters<FNTMOLogBaseCS::FParameters>();
+			BlurParams->NTMOLogLum = LogLumTex;
+			BlurParams->NTMOLogLumSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+			BlurParams->RWNTMOLogBase = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(LogBaseTex));
+			BlurParams->NTMOLogBaseRadius = FMath::Clamp(
+				CVarNTMOLocalExposureRadius.GetValueOnRenderThread(), 0, 16);
+			TShaderMapRef<FNTMOLogBaseCS> LogBaseShader(GetGlobalShaderMap(View.GetFeatureLevel()));
+			FComputeShaderUtils::AddPass(
+				GraphBuilder,
+				RDG_EVENT_NAME("NTMO::LogBase(%dx%d)", RatioLowExtent.X, RatioLowExtent.Y),
+				LogBaseShader, BlurParams,
+				FComputeShaderUtils::GetGroupCount(RatioLowExtent, 8));
+		}
+		LocalExposureBaseTexture = bLocalExposure ? LogBaseTex : nullptr;
 	}
 
 	// ---- Final tonemap pass ----------------------------------------------
@@ -2270,6 +2352,24 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		}
 		PassParameters->NTMOApplyExposure = 1;
 		PassParameters->NTMOExposureScale = FMath::Clamp(CVarNTMOExposureScale.GetValueOnRenderThread(), 0.01f, 100.0f);
+		// Unreal's local exposure. The engine's enable test is "any contrast scale differs
+		// from 1", which this project satisfies in DefaultEngine.ini, so leaving this out is
+		// a real level error on every map in it -- measured at +0.41 stops on Main_Level.
+		{
+			const bool bLE = (CVarNTMOLocalExposure.GetValueOnRenderThread() != 0)
+				&& LocalExposureBaseTexture != nullptr;
+			PassParameters->NTMOLocalExposureEnabled = bLE ? 1 : 0;
+			PassParameters->NTMOLocalExposureBase = bLE
+				? LocalExposureBaseTexture : SceneColor.Texture;
+			PassParameters->NTMOLocalExposureBaseSampler =
+				TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+			PassParameters->NTMOLocalExposureHighlightScale =
+				FMath::Clamp(View.FinalPostProcessSettings.LocalExposureHighlightContrastScale, 0.0f, 2.0f);
+			PassParameters->NTMOLocalExposureShadowScale =
+				FMath::Clamp(View.FinalPostProcessSettings.LocalExposureShadowContrastScale, 0.0f, 2.0f);
+			PassParameters->NTMOLocalExposureMiddleGrey =
+				FMath::Log2(0.18f * FMath::Pow(2.0f, View.FinalPostProcessSettings.AutoExposureBias));
+		}
 		PassParameters->NTMOSceneColor = SceneColor.Texture;
 		PassParameters->NTMOSceneColorSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 		PassParameters->NTMOBloom = Bloom.IsValid() ? Bloom.Texture : SceneColor.Texture;
@@ -2515,6 +2615,10 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 
 	return FScreenPassTexture(Output);
 }
+
+
+
+
 
 
 
