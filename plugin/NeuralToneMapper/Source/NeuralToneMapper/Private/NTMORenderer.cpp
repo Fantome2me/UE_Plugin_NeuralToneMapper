@@ -275,6 +275,19 @@ static TAutoConsoleVariable<int32> CVarNTMODebugLightMap(
 	TEXT("Captured through the normal screenshot path, which is how the thresholds get calibrated."),
 	ECVF_RenderThreadSafe);
 
+// Chain diagnostic (1.1.22): replace the image with one stage of the chain, remapped over a
+// fixed log2 window. Band statistics could only ever say "the shadows are dark"; this says
+// WHERE they went dark, which is the difference between a tuning round and a fix.
+static TAutoConsoleVariable<int32> CVarNTMODebugView(
+	TEXT("r.NTMO.DebugView"),
+	0,
+	TEXT("Replace the image with one stage of the tone chain (0 = normal image).\n")
+	TEXT("1 scene luminance, 2 LUT output, 3 decode output, 4 reference output,\n")
+	TEXT("5 log2(LUT/reference), 6 log2(decode/reference), 7 gates r=pull g=guard b=lit,\n")
+	TEXT("8 the pull's signed stop request, 9 the exposure this pass applies,\n")
+	TEXT("10 View.OneOverPreExposure. Luminance channels: 0.5 == 0.0078 display-linear."),
+	ECVF_RenderThreadSafe);
+
 // Chroma compensation on the decode path only. The LUT path has had its own
 // (ChromaCompensation) since 1.0.7; the decode path never had one, which is why it reads
 // hazier than the LUT at the same measured lightness.
@@ -547,6 +560,7 @@ public:
 		SHADER_PARAMETER(float, NTMOMatchGuardDarkLo)
 		SHADER_PARAMETER(float, NTMOMatchGuardDarkHi)
 		SHADER_PARAMETER(int32, NTMODebugLightMap)
+		SHADER_PARAMETER(int32, NTMODebugView)
 		SHADER_PARAMETER(float, NTMOChromaAmount)
 		SHADER_PARAMETER(float, NTMOEncodeExponent)
 		// 1.1.13 near-black residual: the reference sampled per pixel.
@@ -1186,18 +1200,24 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 
 
 	// ---- LUT --------------------------------------------------------------
-	// One-shot dump of the curve actually in use. Without this there is no way to tell
+	// Dump of the curve actually in use. Without this there is no way to tell
 	// "the plugin is doing nothing" from "the plugin's curve happens to agree with
 	// Unreal's" -- they look identical on screen but are very different claims.
+	//
+	// 1.1.22: this used to fire once, on the first pass. The test harness applies its cvars
+	// about twenty seconds after the editor starts, so both halves of every A/B pair printed
+	// the same defaults and the resulting comparison was meaningless. It now repeats, so the
+	// table in the log belongs to the state the capture was taken in.
 	{
-		static bool bDumpedCurve = false;
-		if (!bDumpedCurve)
+		static int32 CurveDumpCounter = 0;
+		++CurveDumpCounter;
+		if (CurveDumpCounter == 1 || (CurveDumpCounter % 300) == 0)
 		{
-			bDumpedCurve = true;
 			const bool bNeuralCurve = (Provider != nullptr)
 				&& (Provider->GetKind() == ENTMOCurveProviderKind::Neural);
 			UE_LOG(LogTemp, Log,
-				TEXT("[NTMO] Curve in use (%s) | panel peak %.0f nit, fullframe %.0f nit, ABL ratio %.2f, HDR %d, outdev %d | knots(log2 out vs in):"),
+				TEXT("[NTMO] Curve in use #%d (%s) | panel peak %.0f nit, fullframe %.0f nit, ABL ratio %.2f, HDR %d, outdev %d | knots(log2 out vs in):"),
+				CurveDumpCounter,
 				bNeuralCurve ? TEXT("neural") : TEXT("analytic"),
 				Ctx.MaxLuminanceNits, Ctx.MaxFullFrameLuminanceNits,
 				Ctx.ABLRatio, Ctx.bHDREnabled ? 1 : 0, Ctx.OutputDevice);
@@ -2172,6 +2192,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			PassParameters->NTMOMatchGuardDarkLo + 1.0e-5f);
 		PassParameters->NTMODebugLightMap = LightMapTexture != nullptr
 			? CVarNTMODebugLightMap.GetValueOnRenderThread() : 0;
+		PassParameters->NTMODebugView = CVarNTMODebugView.GetValueOnRenderThread();
 		{
 			const float ChromaOverride = CVarNTMODecodeChroma.GetValueOnRenderThread();
 			PassParameters->NTMOChromaAmount = FMath::Clamp(
@@ -2263,16 +2284,41 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		// the global curve -- it is one of the switches below, and guessing which one has
 		// already cost several rounds.
 		{
-			static bool bDumpedPaths = false;
-			if (!bDumpedPaths)
+			static int32 PathsCounter = 0;
+			++PathsCounter;
+			if (PathsCounter == 1 || (PathsCounter % 300) == 0)
 			{
-				bDumpedPaths = true;
 				UE_LOG(LogTemp, Warning,
-					TEXT("[NTMO] PATHS llf=%d local=%d llfMix=%.2f localEnabled=%d lutRef=%d lightMap=%d ratioLow=%d neural=%d"),
+					TEXT("[NTMO] PATHS #%d llf=%d local=%d llfMix=%.2f localEnabled=%d lutRef=%d lightMap=%d ratioLow=%d neural=%d | pull win [%.5f,%.5f]>>[%.5f,%.5f] s=%.2f lift=%.2f | trim win [%.3f,%.3f] s=%.2f"),
+					PathsCounter,
 					UseLLF ? 1 : 0, bLocalOperator ? 1 : 0, PassParameters->LLFMix,
 					PassParameters->NTMOLocalEnabled, PassParameters->NTMOLutReferenceEnabled,
 					PassParameters->NTMOLightMapEnabled, PassParameters->NTMORatioLowEnabled,
-					CVarNTMONeuralOverride.GetValueOnRenderThread());
+					CVarNTMONeuralOverride.GetValueOnRenderThread(),
+					PassParameters->NTMOPullLo, PassParameters->NTMOPullHi,
+					PassParameters->NTMOPullOutLo, PassParameters->NTMOPullOutHi,
+					PassParameters->NTMOPullStrength, PassParameters->NTMOPullLiftMaxStops,
+					PassParameters->NTMORatioLo, PassParameters->NTMORatioHi,
+					PassParameters->NTMORatioStrength);
+				// The curve's inputs, in numbers. Every one of these has been guessed at
+				// from a screenshot at least once: the exposure pair because "the plugin is
+				// darker" is indistinguishable from "the plugin's exposure is smaller", and
+				// the film parameters because the reference LUT is only a reference if it
+				// is the same curve Unreal ran.
+				const FPostProcessSettings& DbgPP = View.FinalPostProcessSettings;
+				UE_LOG(LogTemp, Warning,
+					TEXT("[NTMO] CURVE #%d eyeAdapt=%.5f (shader multiplies it by View.OneOverPreExposure) | film slope=%.4f toe=%.4f shoulder=%.4f black=%.4f white=%.4f curveAmount=%.3f"),
+					PathsCounter,
+					View.GetLastEyeAdaptationExposure(),
+					DbgPP.FilmSlope, DbgPP.FilmToe, DbgPP.FilmShoulder,
+					DbgPP.FilmBlackClip, DbgPP.FilmWhiteClip, DbgPP.ToneCurveAmount);
+				// Filmic vs Standard ACES decides which curve Unreal bakes into its LUT.
+				// The plugin's reference is always FilmToneMap, so if this says ACES the
+				// reference is not merely mis-tuned -- it is a different function.
+				UE_LOG(LogTemp, Warning,
+					TEXT("[NTMO] CURVE #%d tonemappingMethod=%d (0 filmic, 1 standard ACES) | blueCorrection=%.3f expandGamut=%.3f saturation=%.3f"),
+					PathsCounter, (int32)DbgPP.TonemappingMethod,
+					DbgPP.BlueCorrection, DbgPP.ExpandGamut, DbgPP.ColorSaturation.X);
 			}
 		}
 		AddDrawScreenPass(
