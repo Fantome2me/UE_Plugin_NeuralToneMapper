@@ -13,6 +13,28 @@
 #include "NTMOCommon.ush"
 #include "NTMOColorGrading.ush"
 
+// Unreal's own film curve, taken from the engine source instead of re-derived.
+//
+// Every version up to 1.1.12 built the reference LUT from a hand-written port of
+// TonemapCommon.ush FilmToneMap(), with the ACES "glow" and red-modifier prelude left out.
+// That was defensible on paper -- both terms are driven by saturation and vanish for a
+// neutral colour -- but it was never verified against the engine's own output, and it is
+// not the only difference: the port also omitted Unreal's half-precision arithmetic and
+// ToneCurveAmount blend.
+//
+// Measured with r.NTMO.DebugReference 1 (render the reference LUT directly, compare per
+// brightness band against Unreal's frame) the port is +0.25 stops bright overall on
+// Main_Level while being +0.79 stops bright in the 0.002..0.01 band: a SHAPE error, not a
+// gain error. No single scalar can fix a shape error, which is exactly why
+// r.NTMO.MatchRefContrast needed one value on Main_Level (1.9) and a different one on
+// Lvl_ThirdPerson (where even 1.35 over-corrects and crushes the shadows).
+//
+// Including the engine header makes the reference exact by construction. The loose
+// uniforms it declares -- FilmSlope, FilmToe, FilmShoulder, FilmBlackClip, FilmWhiteClip --
+// are bound by name from FNTMOLutBakeCS::FParameters in NTMORenderer.cpp, taken straight
+// from the resolved FPostProcessSettings.
+#include "/Engine/Private/TonemapCommon.ush"
+
 Texture3D<float4> NTMOPlaceholder;	// keeps the shader from being optimised away in some tools
 
 RWTexture3D<float4> RWOutputLUT;
@@ -120,6 +142,23 @@ float NTMOFilmToe;
 float NTMOFilmShoulder;
 float NTMOFilmBlackClip;
 float NTMOFilmWhiteClip;
+
+/**
+ * 1 = call the engine's FilmToneMap() instead of the port below (1.1.13, r.NTMO.ExactReference).
+ *
+ * Kept as a switch for one release so the two references can be A/B'd on the same frame:
+ * the port is still here, unchanged, and `r.NTMO.ExactReference 0` reproduces 1.1.12
+ * exactly. When the exact path is on the contrast correction has nothing left to do, so
+ * NTMOMatchRefContrast is forced to 0 unless a cvar asks for it.
+ */
+int NTMOExactReference;
+/**
+ * Unreal blends the tone-mapped colour back over the linear one by ToneCurveAmount
+ * (PostProcessCombineLUTs.usf, ComputeFilmColorNoGamma). Default 1.0, but a project can
+ * lower it, and a reference that ignores it would be measuring a response Unreal did not
+ * render.
+ */
+float NTMOToneCurveAmount = 1.0f;
 
 /**
  * Unreal 5.8 TonemapCommon.ush FilmToneMap(), tonal path.
@@ -421,8 +460,19 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			const float Blue = saturate(NTMOBlueCorrection);
 
 			float3 FilmAP1 = lerp(ColorAP1, mul(BlueCorrect, ColorAP1), Blue);
-			FilmAP1 = NTMO_UnrealFilmToneMap(FilmAP1);
-			FilmAP1 = NTMO_CorrectReferenceLevel(FilmAP1);
+			if (NTMOExactReference != 0)
+			{
+				// The engine's own code, verbatim. FilmToneMap() is half3 and does the
+				// AP1 -> AP0 -> glow/red-modifier -> AP1 round trip internally, so this is
+				// literally the arithmetic Unreal runs; nothing here can drift from it.
+				const float3 ToneMapped = FilmToneMap(FilmAP1);
+				FilmAP1 = lerp(FilmAP1, ToneMapped, saturate(NTMOToneCurveAmount));
+			}
+			else
+			{
+				FilmAP1 = NTMO_UnrealFilmToneMap(FilmAP1);
+				FilmAP1 = NTMO_CorrectReferenceLevel(FilmAP1);
+			}
 			FilmAP1 = lerp(FilmAP1, mul(BlueCorrectInv, FilmAP1), Blue);
 
 			RWOutputLUT[DispatchThreadId] = float4(max(0.0f, mul((float3x3)NTMOFromAP1, FilmAP1)), 1.0f);

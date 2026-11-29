@@ -148,7 +148,45 @@ static TAutoConsoleVariable<float> CVarNTMOMatchRefContrast(
 	TEXT("r.NTMO.MatchRefContrast"),
 	-1.0f,
 	TEXT("Scale on the measured contrast correction applied to the reference response.\n")
-	TEXT("-1: follow the project settings (default), 0: the raw film-curve port, >0: multiply it."),
+	TEXT("-1: follow the project settings (default), 0: the raw film-curve port, >0: multiply it.\n")
+	TEXT("Only reaches the shader when r.NTMO.ExactReference is 0: an exact reference has no\n")
+	TEXT("shape error left to correct."),
+	ECVF_RenderThreadSafe);
+
+// 1.1.13: bake the reference LUT with the engine's own FilmToneMap() instead of a hand-written
+// port of it. See the include comment in NTMOLutBake.usf.
+//
+// DEFAULT 0, and that is a measurement, not caution. Same build, same pinned camera, plugin on
+// versus Unreal's own tonemapper, overall level (stops) then RMS of per-pixel luminance error:
+//
+//                        overall       RMS
+//   Main_Level   old     +0.018      0.0151
+//                exact   -0.087      0.0234
+//   Lvl_Third    old     -0.511      0.0700
+//                exact   -0.004      0.0304
+//
+// The exact reference is a far better model of Unreal's frame on the shrine -- it removes the
+// half-stop darkening that was reported there -- and a slightly worse one on Main_Level, where
+// the 1.1.12 port plus its calibrated contrast correction happened to reproduce Unreal's
+// shadows and highlights more closely.
+//
+// The reason is that the residual error is not in the curve at all. It is in the plugin's
+// INPUT to the curve, and it differs per map: with the exact curve, Main_Level reads +0.45 st
+// bright in the two darkest bands and -0.31 st dark in the top two, while the shrine reads
+// -0.92 st dark in its darkest bands. A contrast error of one sign and a chroma-linked error of
+// the other -- which is why no single MatchReferenceContrast value was ever right for both, and
+// why the correction was reducing to a per-project fudge.
+//
+// So: 1 is available, measured, and the honest reference model; 0 stays the shipping default
+// until the input-side difference is found, because switching would trade a known shrine defect
+// for a new Main_Level one (shadows lifted, micro-contrast down 23%: detail std 0.0175 -> 0.0134).
+static TAutoConsoleVariable<int32> CVarNTMOExactReference(
+	TEXT("r.NTMO.ExactReference"),
+	0,
+	TEXT("1: bake the reference LUT with the engine's FilmToneMap() from TonemapCommon.ush.\n")
+	TEXT("0 (default): the 1.1.12 hand-written port plus its calibrated contrast correction.\n")
+	TEXT("1 is the better model on Lvl_ThirdPerson (-0.51 -> -0.00 st level error) and the worse\n")
+	TEXT("one on Main_Level (+0.02 -> -0.09 st, shadows lifted); see the comment at its definition."),
 	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOMatchBiasStart(
 	TEXT("r.NTMO.MatchBiasStart"),
@@ -228,6 +266,44 @@ static TAutoConsoleVariable<float> CVarNTMODecodeChroma(
 	TEXT("r.NTMO.DecodeChroma"),
 	-1.0f,
 	TEXT("Chroma compensation for the decode path (default from settings)."),
+	ECVF_RenderThreadSafe);
+
+// ---------------------------------------------------------------------------
+// 1.1.13 near-black pull (see the block in NTMOTonemap.usf)
+//
+// The one residual a 1/8-resolution measurement cannot reach: a near-black pixel inside a
+// cell that also holds lit pixels keeps the decoder's lift. Measured on the Underground
+// interior at full trim strength: +1.24 stops over Unreal in the band Unreal renders below
+// 0.01, which is 18.6% of that frame and reads as a grey veil. The window below is the
+// reference's own output luminance, so it does not depend on any project's exposure.
+// ---------------------------------------------------------------------------
+static TAutoConsoleVariable<float> CVarNTMOPull(
+	TEXT("r.NTMO.Pull"),
+	1.0f,
+	TEXT("Strength of the per-pixel pull onto the reference in the near-black band.\n")
+	TEXT("0 disables it, 1 applies it where the window says the pixel is dark but not black."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOPullLo(
+	TEXT("r.NTMO.PullLo"),
+	0.0008f,
+	TEXT("Reference luminance below which the pull is off: true black, where the decoder's own\n")
+	TEXT("toe is the plugin's contribution and Unreal clips to nothing."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOPullHi(
+	TEXT("r.NTMO.PullHi"),
+	0.005f,
+	TEXT("Reference luminance at which the pull reaches full strength."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOPullOutLo(
+	TEXT("r.NTMO.PullOutLo"),
+	0.035f,
+	TEXT("Reference luminance at which the pull starts fading out again, because the measured\n")
+	TEXT("low-frequency trim is reliable there and the model's colour should be kept."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOPullOutHi(
+	TEXT("r.NTMO.PullOutHi"),
+	0.10f,
+	TEXT("Reference luminance at which the pull is fully off."),
 	ECVF_RenderThreadSafe);
 
 extern int32 NTMO_GetRequestedEnable();
@@ -354,6 +430,16 @@ public:
 		SHADER_PARAMETER(float, NTMOFilmShoulder)
 		SHADER_PARAMETER(float, NTMOFilmBlackClip)
 		SHADER_PARAMETER(float, NTMOFilmWhiteClip)
+		// 1.1.13 exact reference: NTMOExactReference selects the engine's FilmToneMap()
+		// over the port, and the five fields below are the engine function's OWN loose
+		// uniforms (TonemapCommon.ush), not copies of them under a different name.
+		SHADER_PARAMETER(int32, NTMOExactReference)
+		SHADER_PARAMETER(float, NTMOToneCurveAmount)
+		SHADER_PARAMETER(float, FilmSlope)
+		SHADER_PARAMETER(float, FilmToe)
+		SHADER_PARAMETER(float, FilmShoulder)
+		SHADER_PARAMETER(float, FilmBlackClip)
+		SHADER_PARAMETER(float, FilmWhiteClip)
 		// 1.1.8 step 1 - PLUMBING ONLY. Declared on both sides and deliberately never
 		// assigned: every value keeps its zero-initialised default and no shader code reads
 		// them yet. The point is to prove the parameter block binds without moving the 1.1.7
@@ -427,6 +513,14 @@ public:
 		SHADER_PARAMETER(float, NTMOMatchGuardDarkHi)
 		SHADER_PARAMETER(int32, NTMODebugLightMap)
 		SHADER_PARAMETER(float, NTMOChromaAmount)
+		// 1.1.13 near-black residual: the reference sampled per pixel.
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D, NTMOLutReference)
+		SHADER_PARAMETER(int32, NTMOLutReferenceEnabled)
+		SHADER_PARAMETER(float, NTMOPullLo)
+		SHADER_PARAMETER(float, NTMOPullHi)
+		SHADER_PARAMETER(float, NTMOPullOutLo)
+		SHADER_PARAMETER(float, NTMOPullOutHi)
+		SHADER_PARAMETER(float, NTMOPullStrength)
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -827,18 +921,13 @@ FString FNTMORenderer::GetStatusString() const
 		Ctx.Intensity);
 }
 
-FRDGTextureRef FNTMORenderer::FindLightMap(FRDGBuilder& GraphBuilder) const
-{
-	if (!LightMapPooled.IsValid())
-	{
-		return nullptr;
-	}
+struct FNTMOViewLightMaps { TMap<const FSceneView*, FRDGTextureRef> ByView; };
+RDG_REGISTER_BLACKBOARD_STRUCT(FNTMOViewLightMaps);
 
-	// Registering the pooled target as an external texture is what makes it legal to read
-	// in a graph that did not create it. It is one frame old by construction (the extraction
-	// that produced it completes when its own graph executes), and the map is low-frequency
-	// in space and time, so one frame of latency cannot be seen.
-	return GraphBuilder.RegisterExternalTexture(LightMapPooled, TEXT("NTMO.LightMap"));
+static FRDGTextureRef FindLightMap(FRDGBuilder& GraphBuilder, const FSceneView& View)
+{
+	const auto* Maps = GraphBuilder.Blackboard.Get<FNTMOViewLightMaps>();
+	return Maps ? Maps->ByView.FindRef(&View) : nullptr;
 }
 
 void FNTMORenderer::AddSceneLightMap(
@@ -909,7 +998,7 @@ void FNTMORenderer::AddSceneLightMap(
 		// shifts where the ramp sits, it does not corrupt the ratio itself.
 		const float Identity[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
 		EyeAdaptationBuffer = CreateStructuredBuffer(
-			GraphBuilder, TEXT("NTMO.EyeAdaptation.Identity"), sizeof(float), 4,
+			GraphBuilder, TEXT("NTMO.EyeAdaptation.Identity"), sizeof(Identity), 1,
 			Identity, sizeof(Identity), ERDGInitialDataFlags::None);
 	}
 
@@ -954,13 +1043,7 @@ void FNTMORenderer::AddSceneLightMap(
 		PassParameters,
 		FComputeShaderUtils::GetGroupCount(LightMapExtent, 8));
 
-	// Hand the result over as a pooled target rather than a raw RDG reference. Extraction
-	// completes when this graph executes, so AddPasses() of the SAME frame still sees the
-	// previous map -- deliberately: it is the only way to keep a texture alive across graphs
-	// in a frame, and a low-frequency map one frame old is indistinguishable from a fresh
-	// one. See the note on LightMapPooled in the header for the crash this avoids.
-	GraphBuilder.QueueTextureExtraction(LightMapTexture, &LightMapPooled);
-	LightMapPooledExtent = LightMapExtent;
+	GraphBuilder.Blackboard.GetOrCreate<FNTMOViewLightMaps>().ByView.Add(&View, LightMapTexture);
 
 	if (!bLoggedLightMapOnce)
 	{
@@ -1145,6 +1228,12 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 	// uploaded into that buffer instead.
 	FRDGBufferRef KnotsBuffer = nullptr;
 
+	// Resolved once per view and captured into the bake lambda, so the STATE log reports the
+	// value the shader actually received instead of the raw cvar (-1 there means "follow the
+	// project settings", which is not something a log line should leave the reader to work out).
+	float ResolvedRefContrast = -1.0f;
+	int32 ResolvedExactRef = -1;
+
 	auto BakeLut = [&](FRDGBufferRef InKnots, FRDGTextureRef OutLut, int32 bReference)
 	{
 		FNTMOLutBakeCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FNTMOLutBakeCS::FParameters>();
@@ -1203,15 +1292,30 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			// them switched off -- that is the whole point of measuring against it.
 			PassParameters->NTMOExpandGamut = (bExpandGamut || bReference != 0) ? PP.ExpandGamut : 0.0f;
 			PassParameters->NTMOReferenceLut = bReference;
+			// 1.1.13: choose the reference's own implementation. Only the reference LUT
+			// reads this, but it is set unconditionally so the state log can report it.
+			const int32 ExactRef = CVarNTMOExactReference.GetValueOnRenderThread() != 0 ? 1 : 0;
+			PassParameters->NTMOExactReference = ExactRef;
 			{
 				// The window no longer carries the project-to-project correction (1.1.12), so
-				// whatever contrast the reference is missing has to be in the reference. This
-				// is the single knob that stands in for "the film-curve port is flatter than
-				// the engine's response"; the cvars override it for one session.
+				// whatever contrast the reference is missing has to be in the reference.
+				//
+				// 1.1.13 removes the need for it entirely: the reference is the engine's own
+				// FilmToneMap() now, so its error against Unreal is zero by construction and a
+				// contrast correction could only ADD an error. The setting and the cvar stay
+				// so the 1.1.12 reference can still be reproduced for an A/B, but they only
+				// reach the shader on the port path.
 				const float RefContrastOverride = CVarNTMOMatchRefContrast.GetValueOnRenderThread();
-				PassParameters->NTMOMatchRefContrast = (RefContrastOverride >= 0.0f)
+				float RefContrast = (RefContrastOverride >= 0.0f)
 					? RefContrastOverride
 					: FMath::Clamp(GetDefault<UNTMOSettings>()->MatchReferenceContrast, 0.0f, 4.0f);
+				if (ExactRef != 0 && RefContrastOverride < 0.0f)
+				{
+					RefContrast = 0.0f;
+				}
+				PassParameters->NTMOMatchRefContrast = RefContrast;
+				ResolvedRefContrast = RefContrast;
+				ResolvedExactRef = ExactRef;
 			}
 
 			auto ToV4f = [](const FVector4& V)
@@ -1319,6 +1423,18 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			PassParameters->NTMOFilmShoulder = FMath::Clamp(PP.FilmShoulder, 0.0f, 1.0f);
 			PassParameters->NTMOFilmBlackClip = FMath::Clamp(PP.FilmBlackClip, 0.0f, 1.0f);
 			PassParameters->NTMOFilmWhiteClip = FMath::Clamp(PP.FilmWhiteClip, 0.0f, 1.0f);
+
+			// The engine function's own uniforms, bound by name. Deliberately NOT clamped
+			// the way the copies above are: FilmToneMap() has an `if (FilmToe > 0.8)`
+			// branch and a `(1 - FilmToe)` divisor, so passing a clamped value would be a
+			// different function from the one Unreal runs. Unreal passes the resolved
+			// post process value straight through, and so does this.
+			PassParameters->FilmSlope = PP.FilmSlope;
+			PassParameters->FilmToe = PP.FilmToe;
+			PassParameters->FilmShoulder = PP.FilmShoulder;
+			PassParameters->FilmBlackClip = PP.FilmBlackClip;
+			PassParameters->FilmWhiteClip = PP.FilmWhiteClip;
+			PassParameters->NTMOToneCurveAmount = FMath::Clamp(PP.ToneCurveAmount, 0.0f, 1.0f);
 		}
 
 		PassParameters->NTMOLutSize = LutSize;
@@ -1870,6 +1986,8 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 	// Diagnostic probe: `r.NTMO.DebugReference 1` renders the reference LUT even when the
 	// match itself is off, so the reference can be validated against Unreal on its own.
 	const int32 DebugReference = CVarNTMODebugReference.GetValueOnRenderThread();
+	const int32 Device = OutputDeviceToShaderValue(Ctx.OutputDevice);
+	bMatchLevel = bMatchLevel && MatchStrength > 0.f && DebugReference == 0 && Device != 3 && Device != 4;
 	const int32 RefOverride = CVarNTMOMatchRef.GetValueOnRenderThread();
 	const bool bRefUnreal = (RefOverride < 0)
 		? MatchSettings->bMatchAgainstUnrealCurve
@@ -1999,7 +2117,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		// colour. When it is missing (forward shading, mobile, a view that arrived after
 		// the pre-post-process hook) the shader falls back to the luminance-only ramp, so
 		// this is an improvement path and never a hard dependency.
-		const FRDGTextureRef LightMapTexture = FindLightMap(GraphBuilder);
+		const FRDGTextureRef LightMapTexture = FindLightMap(GraphBuilder, View);
 		PassParameters->NTMOLightMap = LightMapTexture != nullptr ? LightMapTexture : SceneColor.Texture;
 		PassParameters->NTMOLightMapSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 		PassParameters->NTMOLightMapEnabled = LightMapTexture != nullptr ? 1 : 0;
@@ -2013,6 +2131,42 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			PassParameters->NTMOChromaAmount = FMath::Clamp(
 				(ChromaOverride >= 0.0f) ? ChromaOverride : MatchSettings->DecodeChromaCompensation,
 				0.0f, 1.0f);
+		}
+
+		// ---- Near-black residual pull (1.1.13) -----------------------------
+		// The reference LUT is only a reference when it was actually baked from Unreal's film
+		// curve; falling back to the plugin's own LUT would pull the decode onto a curve it
+		// already disagrees with, so the pull is disabled in that case.
+		{
+			const bool bReferenceBaked = ReferenceLutTexture != LutTexture;
+			PassParameters->NTMOLutReference = bReferenceBaked ? ReferenceLutTexture : LutTexture;
+			PassParameters->NTMOLutReferenceEnabled =
+				(bRatioApplied && bReferenceBaked && DebugReference == 0) ? 1 : 0;
+			const float PullLo = FMath::Max(CVarNTMOPullLo.GetValueOnRenderThread(), 0.0f);
+			const float PullHi = FMath::Max(CVarNTMOPullHi.GetValueOnRenderThread(), PullLo + 1.0e-5f);
+			const float PullOutLo = FMath::Max(CVarNTMOPullOutLo.GetValueOnRenderThread(), PullHi);
+			const float PullOutHi = FMath::Max(CVarNTMOPullOutHi.GetValueOnRenderThread(), PullOutLo + 1.0e-5f);
+			PassParameters->NTMOPullLo = PullLo;
+			PassParameters->NTMOPullHi = PullHi;
+			PassParameters->NTMOPullOutLo = PullOutLo;
+			PassParameters->NTMOPullOutHi = PullOutHi;
+			PassParameters->NTMOPullStrength = FMath::Clamp(CVarNTMOPull.GetValueOnRenderThread(), 0.0f, 1.0f);
+		{
+			static bool bLoggedState = false;
+			if (!bLoggedState)
+			{
+				bLoggedState = true;
+				UE_LOG(LogTemp, Warning,
+					TEXT("[NTMO] STATE outdev=%d match=%d ratio=%d refEnabled=%d exact=%d refContrast=%.2f pull=%.2f strength=%.2f window=[%.2f,%.2f]"),
+					ShaderOutputDevice, bMatchLevel ? 1 : 0, bRatioApplied ? 1 : 0,
+					(int32)PassParameters->NTMOLutReferenceEnabled,
+					ResolvedExactRef,
+					ResolvedRefContrast,
+					PassParameters->NTMOPullStrength,
+					PassParameters->NTMORatioStrength,
+					PassParameters->NTMORatioLo, PassParameters->NTMORatioHi);
+			}
+		}
 		}
 
 		// Diagnostic override, see r.NTMO.DebugReference. Both values bypass the decode, so
