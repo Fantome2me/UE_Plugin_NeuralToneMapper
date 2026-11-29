@@ -299,6 +299,15 @@ static TAutoConsoleVariable<float> CVarNTMOPull(
 	TEXT("Strength of the per-pixel pull onto the reference in the near-black band.\n")
 	TEXT("0 disables it, 1 applies it where the window says the pixel is dark but not black."),
 	ECVF_RenderThreadSafe);
+// 1.1.20 diagnostic: replace the SDR output transfer with pow(x, exponent). 0 = off.
+// Unreal's SDR path writes pow(FilmColorNoGamma, InverseGamma.y) with InverseGamma.y =
+// 2.2/DisplayGamma (1.0 on a normal target), while this plugin uses strict sRGB; the two
+// differ by ~2.3x in code value near black. 1.0 = identity, 0.4545 = plain 2.2 curve.
+static TAutoConsoleVariable<float> CVarNTMOEncodeExponent(
+	TEXT("r.NTMO.EncodeExponent"),
+	0.0f,
+	TEXT("Diagnostic: output transfer = pow(x, this). 0 keeps the normal encode."),
+	ECVF_RenderThreadSafe);
 // 1.1.18: the pull was one-sided. It could only make a pixel darker, so where the decoder is
 // DARKER than the reference -- the reported dead black -- it did nothing at all.
 static TAutoConsoleVariable<float> CVarNTMOPullLift(
@@ -539,6 +548,7 @@ public:
 		SHADER_PARAMETER(float, NTMOMatchGuardDarkHi)
 		SHADER_PARAMETER(int32, NTMODebugLightMap)
 		SHADER_PARAMETER(float, NTMOChromaAmount)
+		SHADER_PARAMETER(float, NTMOEncodeExponent)
 		// 1.1.13 near-black residual: the reference sampled per pixel.
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D, NTMOLutReference)
 		SHADER_PARAMETER(int32, NTMOLutReferenceEnabled)
@@ -2168,6 +2178,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 				(ChromaOverride >= 0.0f) ? ChromaOverride : MatchSettings->DecodeChromaCompensation,
 				0.0f, 1.0f);
 		}
+		PassParameters->NTMOEncodeExponent = FMath::Max(CVarNTMOEncodeExponent.GetValueOnRenderThread(), 0.0f);
 
 		// ---- Near-black residual pull (1.1.13) -----------------------------
 		// The reference LUT is only a reference when it was actually baked from Unreal's film
