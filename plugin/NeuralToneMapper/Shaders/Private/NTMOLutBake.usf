@@ -186,6 +186,35 @@ float NTMOToneCurveAmount = 1.0f;
  *              (measured deficit: +0.19 at 0.1..0.5)
  * Scaled by NTMOMatchRefContrast so the whole correction can be dialled or turned off.
  */
+/**
+ * Chroma gate on the correction (1.1.13).
+ *
+ * The correction above was calibrated on Main_Level, whose shadows are NEUTRAL: measured on
+ * Unreal's own render of that map, the chroma (max/min channel) of every pixel below 0.02 is
+ * 1.34 at the median, and 67% of them are under 1.5.
+ *
+ * Lvl_ThirdPerson is the opposite: its shadows are dark RED wood and a red interior, so the
+ * median chroma below 0.02 is 5.0 and 72% are above 2.25. Extrapolating a correction measured
+ * on neutral content into that is what turned the shrine black. Measured on the reported
+ * screenshots (plugin off vs on, 2949x1421, same camera):
+ *
+ *   pixels with Y < 0.02 and chroma > 1.5   8.6% of the frame
+ *     Unreal   mean Y 0.00595   (24.8/255)
+ *     plugin   mean Y 0.00196   (15.0/255)      -1.60 stops
+ *     21.9% of them land below 8/255, against 8.7% for Unreal.
+ *
+ * The whole-frame mean moved only -0.05 stops, which is why every earlier measurement of this
+ * frame said it was fine while the shrine itself was black: the defect is local and the mean
+ * hides it.
+ *
+ * So the correction is applied only where it was measured. Both thresholds are cvars
+ * (r.NTMO.CorrChroma0/1) because this is a per-pixel discriminator, not a per-project constant:
+ * a project with neutral shadows keeps the correction everywhere, this shrine's wood keeps none
+ * of it, and the fade is smooth so nothing switches abruptly inside the LUT.
+ */
+float NTMOCorrectionChroma0 = 1.30f;
+float NTMOCorrectionChroma1 = 1.90f;
+
 float3 NTMO_CorrectReferenceLevel(float3 FilmAP1)
 {
 	if (abs(NTMOMatchRefContrast) <= 1.0e-4f)
@@ -194,12 +223,19 @@ float3 NTMO_CorrectReferenceLevel(float3 FilmAP1)
 	}
 
 	const float3 AP1_RGB2Y = float3(0.2722287f, 0.6740818f, 0.0536895f);
-	const float Y = max(dot(max(FilmAP1, 0.0f), AP1_RGB2Y), 1.0e-5f);
+	const float3 C = max(FilmAP1, 0.0f);
+	const float Y = max(dot(C, AP1_RGB2Y), 1.0e-5f);
 	const float S = log2(max(Y, 1.0e-5f) / 0.18f);
+
+	const float Chroma = max(max(C.r, C.g), C.b) / max(min(min(C.r, C.g), C.b), 1.0e-6f);
+	const float Neutral = 1.0f - smoothstep(
+		max(NTMOCorrectionChroma0, 1.0f),
+		max(NTMOCorrectionChroma1, max(NTMOCorrectionChroma0, 1.0f) + 1.0e-3f),
+		Chroma);
 
 	const float Darks = 0.11f * clamp(S, -6.0f, 0.0f);
 	const float Brights = 0.19f * saturate(S / 2.0f);
-	const float Stops = (Darks + Brights) * NTMOMatchRefContrast;
+	const float Stops = (Darks + Brights) * NTMOMatchRefContrast * Neutral;
 	return FilmAP1 * exp2(Stops);
 }
 float3 NTMO_UnrealFilmToneMap(float3 ColorAP1)

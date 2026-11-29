@@ -188,6 +188,22 @@ static TAutoConsoleVariable<int32> CVarNTMOExactReference(
 	TEXT("1 is the better model on Lvl_ThirdPerson (-0.51 -> -0.00 st level error) and the worse\n")
 	TEXT("one on Main_Level (+0.02 -> -0.09 st, shadows lifted); see the comment at its definition."),
 	ECVF_RenderThreadSafe);
+
+// The reference's calibrated contrast correction only applies where it was measured: on neutral
+// shadows. See the comment at NTMO_CorrectReferenceLevel in NTMOLutBake.usf for the pixels.
+static TAutoConsoleVariable<float> CVarNTMOCorrChroma0(
+	TEXT("r.NTMO.CorrChroma0"),
+	1.30f,
+	TEXT("Reference chroma (max/min channel) below which the contrast correction is applied in full.\n")
+	TEXT("Chosen from the two test maps: 65% of Main_Level's dark pixels keep the correction\n")
+	TEXT("in full, while the shrine's dark median is 5.0 and gets none of it."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOCorrChroma1(
+	TEXT("r.NTMO.CorrChroma1"),
+	1.90f,
+	TEXT("Reference chroma above which the contrast correction is not applied at all.\n")
+	TEXT("Smooth between CorrChroma0 and this value."),
+	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOMatchBiasStart(
 	TEXT("r.NTMO.MatchBiasStart"),
 	-1.0f,
@@ -435,6 +451,8 @@ public:
 		// uniforms (TonemapCommon.ush), not copies of them under a different name.
 		SHADER_PARAMETER(int32, NTMOExactReference)
 		SHADER_PARAMETER(float, NTMOToneCurveAmount)
+		SHADER_PARAMETER(float, NTMOCorrectionChroma0)
+		SHADER_PARAMETER(float, NTMOCorrectionChroma1)
 		SHADER_PARAMETER(float, FilmSlope)
 		SHADER_PARAMETER(float, FilmToe)
 		SHADER_PARAMETER(float, FilmShoulder)
@@ -1316,6 +1334,15 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 				PassParameters->NTMOMatchRefContrast = RefContrast;
 				ResolvedRefContrast = RefContrast;
 				ResolvedExactRef = ExactRef;
+			}
+			{
+				// The correction is applied only to neutral shadows. Both thresholds are cvars
+				// so this can be calibrated against a project's actual shadow chroma; the
+				// defaults come from the two test maps (medians 1.34 and 5.0).
+				const float Chroma0 = FMath::Max(CVarNTMOCorrChroma0.GetValueOnRenderThread(), 1.0f);
+				const float Chroma1 = FMath::Max(CVarNTMOCorrChroma1.GetValueOnRenderThread(), Chroma0 + 0.01f);
+				PassParameters->NTMOCorrectionChroma0 = Chroma0;
+				PassParameters->NTMOCorrectionChroma1 = Chroma1;
 			}
 
 			auto ToV4f = [](const FVector4& V)
