@@ -115,6 +115,31 @@ static TAutoConsoleVariable<float> CVarNTMOGamma(
 	TEXT("Inverse gamma used for SDR output encoding.\n"),
 	ECVF_RenderThreadSafe);
 
+// The engine's post-curve power: pow(curve output, 2.2/DisplayGamma) before the transfer
+// function (PostProcessCombineLUTs.usf:305). On a 2.2 display the exponent is 1.0, so this
+// looked like a no-op from the source; a known-input step pattern with the exposure pinned
+// measured the screen as 0.85 (see CHANGELOG 1.1.24). -1 keeps the engine's formula.
+static TAutoConsoleVariable<float> CVarNTMOCurvePower(
+	TEXT("r.NTMO.CurvePower"),
+	0.85f,
+	TEXT("Exponent applied to the tone curve's output, before the display transfer.\n")
+	TEXT("0.85 is measured: on a known step pattern with the exposure pinned it reproduces\n")
+	TEXT("Unreal's own display value to 0.00 stops at the low end, where the uncorrected\n")
+	TEXT("curve is up to 2.0 stops dark. -1 uses the engine's own formula (2.2/DisplayGamma,\n")
+	TEXT("which is 1.0 on a 2.2 display -- the step the source alone says does nothing)."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOCurvePowerFadeLo(
+	TEXT("r.NTMO.CurvePowerFadeLo"),
+	0.02f,
+	TEXT("Display luminance below which the curve power is applied in full."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOCurvePowerFadeHi(
+	TEXT("r.NTMO.CurvePowerFadeHi"),
+	0.25f,
+	TEXT("Display luminance above which the curve power is gone (the measured curve is\n")
+	TEXT("already level with Unreal's there, so lifting it would only over-brighten)."),
+	ECVF_RenderThreadSafe);
+
 // ---------------------------------------------------------------------------
 // 1.1.10 low-frequency tonal reference (see NTMORatio.usf)
 //
@@ -504,6 +529,9 @@ public:
 		SHADER_PARAMETER(float, NTMOFilmDefaultWhiteClip)
 		SHADER_PARAMETER(float, NTMOFilmCurveMaxStops)
 		SHADER_PARAMETER(int32, NTMOLutSize)
+		SHADER_PARAMETER(float, NTMOCurvePower)
+		SHADER_PARAMETER(float, NTMOCurvePowerFadeLo)
+		SHADER_PARAMETER(float, NTMOCurvePowerFadeHi)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<float4>, RWOutputLUT)
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -1505,6 +1533,22 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		}
 
 		PassParameters->NTMOLutSize = LutSize;
+		// The engine's post-curve power step (PostProcessCombineLUTs.usf:305). -1 follows the
+		// engine's own formula, which is 1.0 on a 2.2 display and therefore used to look like
+		// "no step at all"; a known-input step pattern measured the screen behaving as 0.85.
+		{
+			const float Override = CVarNTMOCurvePower.GetValueOnRenderThread();
+			float Power = (Override > 0.0f) ? Override : 1.0f;
+			if (Override <= 0.0f && View.Family && View.Family->RenderTarget)
+			{
+				const float DisplayGamma = View.Family->RenderTarget->GetDisplayGamma();
+				Power = (DisplayGamma > 0.0f) ? (2.2f / DisplayGamma) : 1.0f;
+			}
+			PassParameters->NTMOCurvePower = FMath::Max(Power, 0.05f);
+			PassParameters->NTMOCurvePowerFadeLo = FMath::Max(CVarNTMOCurvePowerFadeLo.GetValueOnRenderThread(), 0.0f);
+			PassParameters->NTMOCurvePowerFadeHi = FMath::Max(CVarNTMOCurvePowerFadeHi.GetValueOnRenderThread(),
+				PassParameters->NTMOCurvePowerFadeLo + 1.0e-4f);
+		}
 		PassParameters->RWOutputLUT = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(OutLut));
 
 		const int32 GroupCount = FMath::DivideAndRoundUp(LutSize, 4);
@@ -2320,6 +2364,28 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 					TEXT("[NTMO] CURVE #%d tonemappingMethod=%d (0 filmic, 1 standard ACES) | blueCorrection=%.3f expandGamut=%.3f saturation=%.3f"),
 					PathsCounter, (int32)DbgPP.TonemappingMethod,
 					DbgPP.BlueCorrection, DbgPP.ExpandGamut, DbgPP.ColorSaturation.X);
+				// The exposure *settings*, resolved: without these there is no way to tell
+				// "the plugin's exposure is wrong" from "the test's exposure was not pinned".
+				// Manual exposure is a constant of the settings alone, so once the method is
+				// 3 and min == max it is computable and reproducible across processes.
+				UE_LOG(LogTemp, Warning,
+					TEXT("[NTMO] EXPOSURE #%d method=%d (0 hist,1 basic,2 manual) min=%.5f max=%.5f bias=%.3f"),
+					PathsCounter, (int32)DbgPP.AutoExposureMethod,
+					DbgPP.AutoExposureMinBrightness, DbgPP.AutoExposureMaxBrightness,
+					DbgPP.AutoExposureBias);
+				// The one transfer the engine applies to the tone curve's own output:
+				//   PostProcessCombineLUTs.usf:305   FilmColor = pow(FilmColorNoGamma, InverseGamma.y)
+				//   PostProcessTonemap.cpp:281       InverseGamma.y = 2.2 / RenderTarget->GetDisplayGamma()
+				// If this is 1.0 the plugin's "curve then sRGB" is right; if it is not, the
+				// engine raises the curve to a power before encoding, and the plugin has been
+				// missing that step since the beginning. Measured behaviour says the engine's
+				// output equals the plugin's reference raised to about 0.86.
+				const float DisplayGamma = (View.Family && View.Family->RenderTarget)
+					? View.Family->RenderTarget->GetDisplayGamma() : -1.0f;
+				UE_LOG(LogTemp, Warning,
+					TEXT("[NTMO] TRANSFER #%d displayGamma=%.4f -> engine's InverseGamma.y = %.4f (1.0 means no power step)"),
+					PathsCounter, DisplayGamma,
+					DisplayGamma > 0.0f ? 2.2f / DisplayGamma : -1.0f);
 			}
 		}
 		AddDrawScreenPass(

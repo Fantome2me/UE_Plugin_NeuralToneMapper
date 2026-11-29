@@ -301,6 +301,26 @@ float NTMOPaperWhiteNits;
 
 int NTMOLutSize;
 
+// The engine's post-curve power step. See the note above the final store.
+// The fade keeps the exponent at 1.0 above the measured range: the pattern says the lift is
+// needed in the toe, and above display ~0.25 the uncorrected curve is already slightly
+// BRIGHTER than Unreal's, so applying the power there would make the highlights worse.
+float NTMOCurvePower = 1.0f;
+float NTMOCurvePowerFadeLo = 0.02f;
+float NTMOCurvePowerFadeHi = 0.25f;
+
+float3 NTMO_ApplyCurvePower(float3 C)
+{
+	const float3 P = max(C, 0.0f);
+	if (NTMOCurvePower > 0.999f)
+	{
+		return P;
+	}
+	const float Lum = dot(P, float3(0.2126f, 0.7152f, 0.0722f));
+	const float Fade = smoothstep(NTMOCurvePowerFadeLo, NTMOCurvePowerFadeHi, Lum);
+	return pow(P, NTMOCurvePower + (1.0f - NTMOCurvePower) * Fade);
+}
+
 float3 SampleGridLinear(uint3 Id, uint Size)
 {
 	// Grid coordinate -> PQ index space -> linear.
@@ -509,9 +529,13 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 				FilmAP1 = NTMO_UnrealFilmToneMap(FilmAP1);
 				FilmAP1 = NTMO_CorrectReferenceLevel(FilmAP1);
 			}
+			// The reference is the same curve Unreal runs, so the same post-curve power
+			// applies -- otherwise the whole match chain would be aiming at a target that
+			// is 0.85-powered away from what the screen actually shows.
 			FilmAP1 = lerp(FilmAP1, mul(BlueCorrectInv, FilmAP1), Blue);
 
-			RWOutputLUT[DispatchThreadId] = float4(max(0.0f, mul((float3x3)NTMOFromAP1, FilmAP1)), 1.0f);
+			const float3 RefLinear = max(0.0f, mul((float3x3)NTMOFromAP1, FilmAP1));
+			RWOutputLUT[DispatchThreadId] = float4(NTMO_ApplyCurvePower(RefLinear), 1.0f);
 			return;
 		}
 
@@ -566,8 +590,22 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	// (PQ is not linear in luminance), so the transfer function moved to the tonemap
 	// shader, after the correction. One pow per pixel is cheap; a wrong gamma is not.
 	// Give chroma back where luminance was compressed.
-	const float3 FinalColor = NTMO_ChromaCompensate(Mapped, NTMOChromaComp,
+	const float3 FinalColorPowerInput = NTMO_ChromaCompensate(Mapped, NTMOChromaComp,
 		max(NTMOMaxNits * 0.01f, 1.0e-4f));
 
-	RWOutputLUT[DispatchThreadId] = float4(max(FinalColor, 0.0f), 1.0f);
+	// The engine's own post-curve power step, which this bake never had:
+	//
+	//   PostProcessCombineLUTs.usf:305   FilmColor = pow(max(0, FilmColorNoGamma), InverseGamma.y)
+	//   PostProcessTonemap.cpp:281       InverseGamma.y = 2.2 / RenderTarget->GetDisplayGamma()
+	//
+	// On a normal 2.2 display that exponent is 1.0, so from the source alone the step looks
+	// like nothing; measured on a known step pattern with the exposure pinned, Unreal's own
+	// display value is this curve raised to 0.85 in the toe, and level with it (within
+	// 0.1 stops) above display 0.25. Applying a single exponent everywhere fixes the toe
+	// exactly and overshoots the highlights by 0.18 stops, which is why the exponent fades
+	// back to 1.0 with luminance instead -- see NTMO_ApplyCurvePower.
+	const float3 CurvePowered = NTMO_ApplyCurvePower(FinalColorPowerInput);
+
+	RWOutputLUT[DispatchThreadId] = float4(CurvePowered, 1.0f);
 }
+

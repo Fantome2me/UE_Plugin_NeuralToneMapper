@@ -443,6 +443,30 @@ void MainPS(
 			const float GlobalExp = (NTMOApplyExposure != 0) ? NTMOEyeAdaptationBuffer[0].x : 0.0f;
 			Show = saturate(0.5f + log2(max(GlobalExp, 1e-4f)) / 8.0f).xxx;
 		}
+		// 13 = split screen: scene on the left, the reference response on the right, and the
+		// right half is drawn from the MIRRORED screen position, so pixel (x, y) on the left
+		// and pixel (x + 0.5, y) on the right are the same piece of scene measured two ways.
+		// Two quantities that have to be compared (does this curve applied to this input give
+		// that output?) used to need two captures, and two captures mean two exposures --
+		// which is exactly the ambiguity that has been blurring this measurement.
+		if (NTMODebugView == 13)
+		{
+			if (TextureUV.x < 0.5f)
+			{
+				Show = NTMO_DbgLog2Lum(LinearColor).xxx;
+			}
+			else
+			{
+				const float2 MUV = float2((TextureUV.x - 0.5f) * 2.0f * 0.5f, TextureUV.y);
+				const float3 MScene = NTMOSceneColor.SampleLevel(NTMOSceneColorSampler, MUV, 0).rgb;
+				const float3 MLinear = max(MScene * NTMOSceneColorTint, 0.0f) * Exposure;
+				const float3 MUVW =
+					saturate(NTMO_LinearToLutIndex(MLinear)) * NTMOLutScale + NTMOLutOffset;
+				const float3 MRef =
+					max(NTMOLutReference.SampleLevel(NTMOLutSampler, MUVW, 0).rgb, 0.0f);
+				Show = NTMO_DbgLog2Lum(max(MRef, 1.0e-8f)).xxx;
+			}
+		}
 		// Same transfer as the image, so a capture decodes back to exactly these values.
 		OutColor = float4(NTMO_EncodeOutput(saturate(Show), NTMOOutputDevice, NTMOGamma), 1.0f);
 		return;
