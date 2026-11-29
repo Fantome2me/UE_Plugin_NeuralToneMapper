@@ -100,6 +100,21 @@ float NTMOColorCorrectionHighlightsMax;
 // plugin's LUT path sits about 0.7 stops below Unreal, so the correction stopped 0.5
 // stops short and simply could not be tuned to close the gap on any other project.
 int NTMOReferenceLut;
+/**
+ * Contrast correction applied to the reference's own tone response.
+ *
+ * The film-curve port is not exact. Measured against Unreal's own render of the same frame
+ * (render the reference LUT directly with r.NTMO.DebugReference 1, then compare per
+ * brightness band) it is high in the shadows and low in the highlights -- a flatness of
+ * about 0.85 stops end to end. Before this correction the only way to remove the resulting
+ * haze was to force the plugin's own shadows BELOW the reference with a calibrated window,
+ * which is what made the shrine level read as uniformly darker: a per-project fudge standing
+ * in for a curve error.
+ *
+ * Expressed in the reference's own display luminance, so it is a function of level and not
+ * of any project's exposure. `S` is stops away from the 18% pivot.
+ */
+float NTMOMatchRefContrast = 1.0f;
 float NTMOFilmSlope;
 float NTMOFilmToe;
 float NTMOFilmShoulder;
@@ -122,6 +137,32 @@ float NTMOFilmWhiteClip;
  * Everything else -- the pre/post desaturate, the toe/straight/shoulder solve around
  * InMatch = OutMatch = 0.18 and the smoothstep splice -- is the engine's code verbatim.
  */
+/**
+ * Pull the reference response onto Unreal's measured shape.
+ *
+ * Two one-sided terms, both in stops of the response's own display luminance:
+ *   darks   -- 0.11 stop of darkening per stop below the 18% pivot, saturating at 6 stops
+ *              (measured deficit: -0.67 stops at 0.005, -0.34 at 0.02)
+ *   brights -- 0.19 stop of lift, reached 2 stops above the pivot
+ *              (measured deficit: +0.19 at 0.1..0.5)
+ * Scaled by NTMOMatchRefContrast so the whole correction can be dialled or turned off.
+ */
+float3 NTMO_CorrectReferenceLevel(float3 FilmAP1)
+{
+	if (abs(NTMOMatchRefContrast) <= 1.0e-4f)
+	{
+		return FilmAP1;
+	}
+
+	const float3 AP1_RGB2Y = float3(0.2722287f, 0.6740818f, 0.0536895f);
+	const float Y = max(dot(max(FilmAP1, 0.0f), AP1_RGB2Y), 1.0e-5f);
+	const float S = log2(max(Y, 1.0e-5f) / 0.18f);
+
+	const float Darks = 0.11f * clamp(S, -6.0f, 0.0f);
+	const float Brights = 0.19f * saturate(S / 2.0f);
+	const float Stops = (Darks + Brights) * NTMOMatchRefContrast;
+	return FilmAP1 * exp2(Stops);
+}
 float3 NTMO_UnrealFilmToneMap(float3 ColorAP1)
 {
 	const float3 AP1_RGB2Y = float3(0.2722287f, 0.6740818f, 0.0536895f);
@@ -381,6 +422,7 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 			float3 FilmAP1 = lerp(ColorAP1, mul(BlueCorrect, ColorAP1), Blue);
 			FilmAP1 = NTMO_UnrealFilmToneMap(FilmAP1);
+			FilmAP1 = NTMO_CorrectReferenceLevel(FilmAP1);
 			FilmAP1 = lerp(FilmAP1, mul(BlueCorrectInv, FilmAP1), Blue);
 
 			RWOutputLUT[DispatchThreadId] = float4(max(0.0f, mul((float3x3)NTMOFromAP1, FilmAP1)), 1.0f);

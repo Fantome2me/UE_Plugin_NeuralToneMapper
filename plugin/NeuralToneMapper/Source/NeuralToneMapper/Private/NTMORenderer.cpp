@@ -144,6 +144,12 @@ static TAutoConsoleVariable<float> CVarNTMOMatchHi(
 	-1000.0f,
 	TEXT("Upper edge of the allowed low-frequency window, in stops (default from settings)."),
 	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOMatchRefContrast(
+	TEXT("r.NTMO.MatchRefContrast"),
+	1.0f,
+	TEXT("Scale on the measured contrast correction applied to the reference response.\n")
+	TEXT("0 disables it, so the raw film-curve port can be compared against Unreal directly."),
+	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOMatchBiasStart(
 	TEXT("r.NTMO.MatchBiasStart"),
 	-1.0f,
@@ -302,6 +308,7 @@ public:
 		// 1.1.10: bake Unreal's own response instead of the plugin's, for the
 		// low-frequency tonal reference. See NTMO_UnrealFilmToneMap in NTMOLutBake.usf.
 		SHADER_PARAMETER(int32, NTMOReferenceLut)
+		SHADER_PARAMETER(float, NTMOMatchRefContrast)
 		SHADER_PARAMETER(float, NTMOFilmSlope)
 		SHADER_PARAMETER(float, NTMOFilmToe)
 		SHADER_PARAMETER(float, NTMOFilmShoulder)
@@ -966,6 +973,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			// them switched off -- that is the whole point of measuring against it.
 			PassParameters->NTMOExpandGamut = (bExpandGamut || bReference != 0) ? PP.ExpandGamut : 0.0f;
 			PassParameters->NTMOReferenceLut = bReference;
+			PassParameters->NTMOMatchRefContrast = CVarNTMOMatchRefContrast.GetValueOnRenderThread();
 
 			auto ToV4f = [](const FVector4& V)
 			{

@@ -359,7 +359,7 @@ public:
 	 * up, so a small under-exposure is tolerated rather than forced.
 	 */
 	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "-1.5", ClampMax = "0.0", DisplayName = "Window Bottom (stops)"))
-	float MatchWindowLoStops = -0.65f;
+	float MatchWindowLoStops = -0.30f;
 
 	/**
 	 * Top edge of the window, in stops. 0 forces the low-frequency response to land
@@ -368,7 +368,7 @@ public:
 	 * "keeps the model's look".
 	 */
 	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "-0.25", ClampMax = "1.0", DisplayName = "Window Top (stops)"))
-	float MatchWindowHiStops = -0.55f;
+	float MatchWindowHiStops = -0.20f;
 
 	/** 0 leaves the decode untouched, 1 applies the full trim. Fractional to fade it in. */
 	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "0.0", ClampMax = "1.0", DisplayName = "Match Strength"))
@@ -386,7 +386,7 @@ public:
 	 * and lowering the exposure.
 	 */
 	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "-0.50", ClampMax = "0.60", DisplayName = "Highlight Window Bias (stops)"))
-	float MatchHighlightBiasStops = 1.05f;
+	float MatchHighlightBiasStops = 0.25f;
 
 	/**
 	 * Reference luminance at which the highlight bias is zero, and where it is fully
