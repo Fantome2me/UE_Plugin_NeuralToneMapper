@@ -1213,6 +1213,27 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 	{
 		return Output;
 	}
+	// What the plugin actually receives. Every multiplicative term in the chain has been
+	// verified against a known-input pattern, and the remaining difference on Main_Level is a
+	// constant 1.217x on the value fed to the curve -- so the next thing to look at is the
+	// resource itself, not the arithmetic applied to it.
+	{
+		static int32 SceneDescCounter = 0;
+		++SceneDescCounter;
+		if (SceneDescCounter == 60)
+		{
+			const FRDGTextureDesc& D = SceneColor.Texture->Desc;
+			UE_LOG(LogTemp, Warning,
+				TEXT("[NTMO] SCENE extent=%dx%d format=%d slices=%d | ViewportRect=(%d,%d %dx%d) | Unscaled=(%d,%d %dx%d) | ScreenPercentage=%.3f"),
+				D.Extent.X, D.Extent.Y, (int32)D.Format, D.ArraySize,
+				SceneColor.ViewRect.Min.X, SceneColor.ViewRect.Min.Y,
+				SceneColor.ViewRect.Width(), SceneColor.ViewRect.Height(),
+				View.UnscaledViewRect.Min.X, View.UnscaledViewRect.Min.Y,
+				View.UnscaledViewRect.Width(), View.UnscaledViewRect.Height(),
+				View.UnscaledViewRect.Width() > 0
+					? (float)SceneColor.ViewRect.Width() / (float)View.UnscaledViewRect.Width() : 0.0f);
+		}
+	}
 
 	// Bloom is optional; anything can be missing if a view disables bloom.
 	FScreenPassTexture Bloom = FScreenPassTexture::CopyFromSlice(
@@ -2455,6 +2476,18 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 					PathsCounter, (int32)DbgPP.AutoExposureMethod,
 					DbgPP.AutoExposureMinBrightness, DbgPP.AutoExposureMaxBrightness,
 					DbgPP.AutoExposureBias);
+				// Local exposure is the one input to Unreal's tonemapper the plugin cannot
+				// reproduce: it multiplies the scene by a per-pixel factor derived from a
+				// bilateral grid, and it is enabled per view, not per project -- so it can be
+				// on for one map and off for another with no asset difference at all.
+				UE_LOG(LogTemp, Warning,
+					TEXT("[NTMO] LOCALEXPOSURE #%d override=%d method=%d highlight=%.2f shadow=%.2f detail=%.2f | sceneColorTint=(%.3f,%.3f,%.3f)"),
+					PathsCounter, DbgPP.bOverride_LocalExposureMethod ? 1 : 0,
+					(int32)DbgPP.LocalExposureMethod,
+					DbgPP.LocalExposureHighlightContrastScale,
+					DbgPP.LocalExposureShadowContrastScale,
+					DbgPP.LocalExposureDetailStrength,
+					DbgPP.SceneColorTint.R, DbgPP.SceneColorTint.G, DbgPP.SceneColorTint.B);
 				// The one transfer the engine applies to the tone curve's own output:
 				//   PostProcessCombineLUTs.usf:305   FilmColor = pow(FilmColorNoGamma, InverseGamma.y)
 				//   PostProcessTonemap.cpp:281       InverseGamma.y = 2.2 / RenderTarget->GetDisplayGamma()

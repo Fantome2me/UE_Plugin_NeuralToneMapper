@@ -1,3 +1,47 @@
+## 1.1.32 — 找到一个真实的缺失功能：本地曝光在这个项目里是开着的
+
+### 它怎么被发现的
+
+把 SceneColor 资源和后处理设置都打出来之后，日志里出现了两行关键的值：
+
+```
+LOCALEXPOSURE #900 override=0 method=0 highlight=0.80 shadow=0.80 detail=1.00 | sceneColorTint=(1.000,1.000,1.000)
+```
+
+而引擎的启用条件（`PostProcessing.cpp:799`）是：
+
+```cpp
+bLocalExposureEnabled =
+    !FMath::IsNearlyEqual(LocalExposureHighlightContrastScale, 1.0f) ||
+    !FMath::IsNearlyEqual(LocalExposureShadowContrastScale, 1.0f) ||
+    ... LocalExposureDetailStrength != 1.0f;
+```
+
+**两个对比度系数是 0.80，不是 1.0** —— 来自 `DefaultEngine.ini` 里那两行
+`r.DefaultFeature.LocalExposure.HighlightContrastScale=0.8` / `ShadowContrastScale=0.8`。
+也就是说**本地曝光在本项目里是启用的**，而插件从来没有实现过它。
+（第一轮我看到那两行时判断成"只是默认值，无害"，那个判断是错的。）
+
+### 但它不是 1.217 倍的来源
+
+在 Main_Level 上把两边的本地曝光都关掉再比：
+
+| Main_Level（曝光已钉死）| 整帧 | 暗部 | RMS |
+|---|---|---|---|
+| 本地曝光 **关**（两边都关）| **+0.768** | +1.77 | 1.365 |
+| 本地曝光 **按项目设置开着** | **+0.408** | +1.23 | 0.899 |
+
+关掉之后插件反而偏得更多。说明**本地曝光是抬高 Unreal 那一侧（+0.36 档），
+部分掩盖了插件本来就偏亮的问题**——两个误差今天在互相抵消。
+
+### 因此下一轮有两条明确的工作
+
+1. **实现本地曝光**：这是项目里真实开着的后处理阶段，插件缺它就不可能在带调色的项目里对齐。
+   引擎的算法在 `PostProcessLocalExposure.cpp`（降采样 → 双边网格 → 模糊 →
+   `CalculateLocalExposure`），参数就是上面那三个系数。
+2. **继续追 1.217 倍**：它和本地曝光方向相反，实现本地曝光之后 Main_Level 会先变差
+   （约 +0.77），所以这两个必须一起解决。
+
 ## 1.1.31 — 把 Main_Level 的调色也搬到标板上：仍然对上，所以问题不在插件算的那一侧
 
 1.1.30 把误差收敛到"插件读到的 SceneColor 比 Unreal 的大 1.217 倍"。这一版把最后一个没测过的
