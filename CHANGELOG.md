@@ -1,3 +1,51 @@
+## 1.1.33 — 量化本地曝光：Main_Level 上值 0.41 档，公式已取出
+
+1.1.32 发现本地曝光在本项目里是开着的。这一版量了它到底值多少，并把要移植的公式读全了。
+
+### 值多少
+
+在同一个钉死曝光下，只切换本地曝光：
+
+| Main_Level | Unreal 整帧均值 |
+|---|---|
+| 本地曝光关 | 0.050206 |
+| 本地曝光开（项目设置 0.8/0.8）| 0.066685 |
+| **差值** | **+0.410 档** |
+
+`+0.410` 和插件在 Main_Level 上的其他误差同量级。它和 1.217 倍**方向相反**，
+所以两者现在互相抵消了一部分——这就是为什么单看整帧只有 +0.56 档。
+
+### 要移植的公式（`PostProcessHistogramCommon.ush:279`）
+
+```
+DetailLogLum  = LogLum - BaseLogLum
+BaseCentered  = BaseLogLum - LogMiddleGrey
+ContrastScale = BaseCentered > 0 ? HighlightContrastScale : ShadowContrastScale
+
+// 阈值（Highlight/ShadowThreshold 与 ThresholdStrength）
+ThresholdOffset = (BaseCentered - M) * (1 - T)
+BaseCentered   -= ThresholdOffset
+
+LogLocalLum = LogMiddleGrey + ThresholdOffset
+            + BaseCentered * ContrastScale
+            + DetailLogLum * DetailStrength
+return exp2(LogLocalLum - LogLum)          // 每像素乘到场景色上
+```
+
+其中 `BaseLogLum` 来自 `CalculateBaseLogLuminance(BilateralLum, BlurredLum, Blend, ExposureScale)`，
+也就是**双边网格层 + 模糊对数亮度层**按 `LocalExposureBlurredLuminanceBlend` 混合。
+
+### 移植的难点（必须先说清楚）
+
+`BaseLogLum` 是这套算法里唯一不好抄的部分：引擎用双边网格（深度/宽度由设置决定）做边缘保持的
+基底层，再用一个模糊的对数亮度层兜底。插件如果要复刻，需要：
+1. 一个 1/8 分辨率对数亮度 pass；
+2. 一个**大半径**的模糊（近似双边基底），以及
+3. `LocalExposureBlurredLuminanceBlend` 的混合。
+
+如果只用一个普通模糊去近似双边网格，就会在边界附近引入光晕——那正是这类算法最容易做坏的地方，
+所以下一轮不能只"大致实现一下"，得先决定用哪一层作为基底，再用标板/两张真实地图验它。
+
 ## 1.1.32 — 找到一个真实的缺失功能：本地曝光在这个项目里是开着的
 
 ### 它怎么被发现的
