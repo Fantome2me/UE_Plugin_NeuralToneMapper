@@ -1,4 +1,4 @@
-// Copyright (c) 2026. All Rights Reserved.
+﻿// Copyright (c) 2026. All Rights Reserved.
 
 #include "NTMORenderer.h"
 #include "Async/Async.h"
@@ -140,6 +140,14 @@ static TAutoConsoleVariable<float> CVarNTMOTrimGuard(
 	TEXT("Override the low-frequency trim's guard: -1 shipped, 0 the trim never acts,\n")
 	TEXT("1 the trim acts everywhere. The guard exists to protect the decoder's own toe in\n")
 	TEXT("unlit shadows, which was measured while the reference itself was still wrong."),
+	ECVF_RenderThreadSafe);
+// Instrument check for the low-frequency trim: force the ratio pass's stored value, so
+// "does the trim actually consume this texture" stops being an assumption.
+static TAutoConsoleVariable<int32> CVarNTMODebugRatio(
+	TEXT("r.NTMO.DebugRatio"),
+	0,
+	TEXT("Force the ratio pass's stored value: 0 normal, 1 forces +3 stops, -1 forces -3.\n")
+	TEXT("If the picture does not move, the trim is not reading that texture."),
 	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOCurvePowerFadeHi(
 	TEXT("r.NTMO.CurvePowerFadeHi"),
@@ -581,6 +589,7 @@ public:
 		SHADER_PARAMETER(int32, NTMOOutputDevice)
 		SHADER_PARAMETER(float, NTMOGamma)
 		SHADER_PARAMETER(float, NTMOOutputPeakLinear)
+		SHADER_PARAMETER(int32, NTMODebugRatio)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, NTMORatioLow)
 		SHADER_PARAMETER_SAMPLER(SamplerState, NTMORatioLowSampler)
 		SHADER_PARAMETER(int32, NTMORatioLowEnabled)
@@ -662,6 +671,7 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, NTMOEyeAdaptationBuffer)
 		SHADER_PARAMETER(int32, NTMOApplyExposure)
 		SHADER_PARAMETER(float, NTMOOutputPeakLinear)
+		SHADER_PARAMETER(int32, NTMODebugRatio)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWNTMORatioLow)
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -2164,6 +2174,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		RatioParams->LLFImageSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 		RatioParams->NTMOEyeAdaptationBuffer = GraphBuilder.CreateSRV(EyeAdaptationBuffer);
 		RatioParams->NTMOApplyExposure = 1;
+		RatioParams->NTMODebugRatio = CVarNTMODebugRatio.GetValueOnRenderThread();
 		RatioParams->NTMOOutputPeakLinear = Ctx.bHDREnabled
 			? FMath::Clamp(Ctx.MaxLuminanceNits / 100.0f, 0.01f, 100.0f)
 			: 1.0f;
@@ -2415,3 +2426,4 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 
 	return FScreenPassTexture(Output);
 }
+

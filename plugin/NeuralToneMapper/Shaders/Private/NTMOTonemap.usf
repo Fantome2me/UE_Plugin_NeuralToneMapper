@@ -481,6 +481,33 @@ void MainPS(
 			const float4 R = NTMORatioLow.SampleLevel(NTMORatioLowSampler, TextureUV, 0);
 			Show = NTMO_DbgLog2Lum(float3(R.a, R.a, R.a)).xxx;
 		}
+		// 18 = split screen, both halves at the MIRRORED position: left is the per-pixel
+		// ratio (decode at this pixel's own colour over the reference at that colour), right
+		// is the cell ratio the low-frequency trim actually stores and acts on. Same scene
+		// point, two measurements, one image. If the halves differ by a shift it is a UV
+		// problem; if they differ by a constant it is a systematic one.
+		if (NTMODebugView == 18)
+		{
+			if (TextureUV.x >= 0.5f)
+			{
+				const float2 MUV18 = float2((TextureUV.x - 0.5f), TextureUV.y);
+				const float4 R = NTMORatioLow.SampleLevel(NTMORatioLowSampler, MUV18, 0);
+				Show = NTMO_DbgStops(R.r).xxx;
+			}
+			else
+			{
+				const float3 PixelDecoded = max(DbgDecode, 1.0e-8f);
+				const float3 PixelRef = max(DbgRef, 1.0e-8f);
+				Show = NTMO_DbgStops(log2(
+					dot(PixelDecoded, float3(0.2126f, 0.7152f, 0.0722f))
+					/ dot(PixelRef, float3(0.2126f, 0.7152f, 0.0722f)))).xxx;
+			}
+		}
+		// 19 = the finished display value (Mapped) alone, so it can be compared against 3
+		// (the decode) and 4 (the reference) captured in their own runs. Mode 14 compares
+		// Mapped against a freshly sampled reference and disagrees with mode 18 by 0.7
+		// stops; this isolates which of the three quantities is the odd one out.
+		if (NTMODebugView == 19) { Show = NTMO_DbgLog2Lum(max(Mapped, 1.0e-8f)).xxx; }
 		if (NTMODebugView == 12)
 		{
 			const float GlobalExp = (NTMOApplyExposure != 0) ? NTMOEyeAdaptationBuffer[0].x : 0.0f;

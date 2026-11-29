@@ -1,4 +1,4 @@
-// Copyright (c) 2026. All Rights Reserved.
+﻿// Copyright (c) 2026. All Rights Reserved.
 //
 // Low-frequency tonal reference (NTM 1.1.10).
 //
@@ -72,6 +72,9 @@ StructuredBuffer<float4> NTMOEyeAdaptationBuffer;
 int NTMOApplyExposure;
 
 float NTMOOutputPeakLinear;
+
+/// 0 = normal, 1 = force the stored ratio to +3 stops, -1 = force it to -3 stops.
+int NTMODebugRatio;
 
 // xyz = log2( decode / reference ) per channel, w = the reference's luminance for that cell.
 RWTexture2D<float4> RWNTMORatioLow;
@@ -158,6 +161,15 @@ void MainCS_RatioLow(uint3 DispatchThreadId : SV_DispatchThreadID)
 	// essentially zero would produce an enormous ratio and crush the toe that 1.1.7 added
 	// precisely to keep those cells from going black.
 	const float3 SafetyFloor = 1.0e-5f;
-	const float3 Ratio = log2(max(Decoded, SafetyFloor) / max(Reference, SafetyFloor));
+	float3 Ratio = log2(max(Decoded, SafetyFloor) / max(Reference, SafetyFloor));
+	// Instrument check: force the stored ratio to a known value so "does the trim actually
+	// consume this texture" stops being an assumption. If forcing +3 stops does not move the
+	// picture, the trim is not reading this pass's output at all and every previous
+	// interpretation of RatioLow was describing a texture nothing uses.
+	if (NTMODebugRatio != 0)
+	{
+		Ratio = (NTMODebugRatio > 0) ? float3(3.0f, 3.0f, 3.0f) : float3(-3.0f, -3.0f, -3.0f);
+	}
 	RWNTMORatioLow[DispatchThreadId.xy] = float4(clamp(Ratio, -6.0f, 6.0f), ReferenceY);
 }
+
