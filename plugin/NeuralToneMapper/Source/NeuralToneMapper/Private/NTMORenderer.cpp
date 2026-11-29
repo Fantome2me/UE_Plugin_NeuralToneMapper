@@ -161,6 +161,12 @@ static TAutoConsoleVariable<float> CVarNTMOWhiteTint(
 	-1000.0f,
 	TEXT("Override the white balance tint. -1000 follows the volume."),
 	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOExposureScale(
+	TEXT("r.NTMO.ExposureScale"),
+	1.0f,
+	TEXT("Multiplies the exposure this pass applies. Diagnostic: it measures how much of a\n")
+	TEXT("map's error is a plain level error before anything is changed to fix it."),
+	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOVignette(
 	TEXT("r.NTMO.Vignette"),
 	-1.0f,
@@ -589,6 +595,7 @@ public:
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, NTMOEyeAdaptationBuffer)
 		SHADER_PARAMETER(FVector3f, NTMOSceneColorTint)
 		SHADER_PARAMETER(int32, NTMOApplyExposure)
+		SHADER_PARAMETER(float, NTMOExposureScale)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, NTMOSceneColor)
 		SHADER_PARAMETER_SAMPLER(SamplerState, NTMOSceneColorSampler)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, NTMOBloom)
@@ -691,6 +698,7 @@ public:
 		SHADER_PARAMETER_SAMPLER(SamplerState, LLFImageSampler)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, NTMOEyeAdaptationBuffer)
 		SHADER_PARAMETER(int32, NTMOApplyExposure)
+		SHADER_PARAMETER(float, NTMOExposureScale)
 		SHADER_PARAMETER(float, NTMOOutputPeakLinear)
 		SHADER_PARAMETER(int32, NTMODebugRatio)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWNTMORatioLow)
@@ -725,6 +733,7 @@ public:
 		SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FSceneTextureUniformParameters, SceneTexturesStruct)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, NTMOEyeAdaptationBuffer)
 		SHADER_PARAMETER(int32, NTMOApplyExposure)
+		SHADER_PARAMETER(float, NTMOExposureScale)
 		SHADER_PARAMETER(FVector4f, NTMOSceneRect)
 		SHADER_PARAMETER(float, NTMOAlbedoFloor)
 		SHADER_PARAMETER(float, NTMOUnlitLo)
@@ -2239,6 +2248,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			PassParameters->NTMOSceneColorTint = FVector3f(Tint.R, Tint.G, Tint.B);
 		}
 		PassParameters->NTMOApplyExposure = 1;
+		PassParameters->NTMOExposureScale = FMath::Clamp(CVarNTMOExposureScale.GetValueOnRenderThread(), 0.01f, 100.0f);
 		PassParameters->NTMOSceneColor = SceneColor.Texture;
 		PassParameters->NTMOSceneColorSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 		PassParameters->NTMOBloom = Bloom.IsValid() ? Bloom.Texture : SceneColor.Texture;
@@ -2472,6 +2482,9 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 
 	return FScreenPassTexture(Output);
 }
+
+
+
 
 
 

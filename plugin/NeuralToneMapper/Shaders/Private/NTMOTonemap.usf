@@ -90,6 +90,8 @@ float NTMO_Log2Lum(float3 LinearColor)
 StructuredBuffer<float4> NTMOEyeAdaptationBuffer;
 float3 NTMOSceneColorTint;
 int NTMOApplyExposure;
+/** Diagnostic: multiplies the exposure this pass applies (r.NTMO.ExposureScale). */
+float NTMOExposureScale = 1.0f;
 Texture2D LLFImage;
 float4 LLFRect;
 float LLFMix;
@@ -245,6 +247,7 @@ void MainPS(
 	{
 		const float GlobalExposure = NTMOEyeAdaptationBuffer[0].x;
 		Exposure = View.OneOverPreExposure * GlobalExposure;
+		Exposure *= NTMOExposureScale;
 	}
 
 	// SceneColorTint applies to scene colour only; bloom is added afterwards, matching
@@ -570,5 +573,7 @@ void MainPS(
 
 	OutColor = float4(Encoded, 1.0f);
 }
+
+
 
 
