@@ -359,7 +359,7 @@ public:
 	 * up, so a small under-exposure is tolerated rather than forced.
 	 */
 	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "-1.5", ClampMax = "0.0", DisplayName = "Window Bottom (stops)"))
-	float MatchWindowLoStops = -0.20f;
+	float MatchWindowLoStops = -0.65f;
 
 	/**
 	 * Top edge of the window, in stops. 0 forces the low-frequency response to land
@@ -368,11 +368,25 @@ public:
 	 * "keeps the model's look".
 	 */
 	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "-0.25", ClampMax = "1.0", DisplayName = "Window Top (stops)"))
-	float MatchWindowHiStops = -0.10f;
+	float MatchWindowHiStops = -0.55f;
 
 	/** 0 leaves the decode untouched, 1 applies the full trim. Fractional to fade it in. */
 	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "0.0", ClampMax = "1.0", DisplayName = "Match Strength"))
 	float MatchStrength = 1.0f;
+
+	/**
+	 * Stops added to the window at the BRIGHT end of the range.
+	 *
+	 * One number cannot fix both ends. Measured against Unreal on the Underground interior,
+	 * this plugin's reference response sits about 0.7 stops high in the shadows and level
+	 * with Unreal in the highlights; a flat window therefore either keeps the haze or dims
+	 * the whole picture trying to remove it. With a bias the window slides: the shadow end
+	 * uses Lo/Hi as given, the highlight end uses Lo/Hi + bias. A positive bias holds the
+	 * highlights while the shadows are pulled down -- the difference between removing a veil
+	 * and lowering the exposure.
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "-0.50", ClampMax = "0.60", DisplayName = "Highlight Window Bias (stops)"))
+	float MatchHighlightBiasStops = 0.60f;
 
 	/**
 	 * Which response the decoder is measured against.

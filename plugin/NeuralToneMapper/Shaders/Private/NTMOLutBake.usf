@@ -368,8 +368,22 @@ void MainCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			// No plugin look (saturation, gamut compression, highlight desaturation,
 			// mid-grey reshaping, chroma compensation) -- those are the plugin's, and the
 			// entire point of this LUT is to record what Unreal would have produced.
-			const float3 Filmed = NTMO_UnrealFilmToneMap(ColorAP1);
-			RWOutputLUT[DispatchThreadId] = float4(max(0.0f, mul((float3x3)NTMOFromAP1, Filmed)), 1.0f);
+			//
+			// The film curve has to sit INSIDE the blue correction, exactly as
+			// ComputeFilmColorNoGamma in PostProcessCombineLUTs.usf does: correct, tone map,
+			// un-correct. BlueCorrection defaults to 0.6 and this level does not override it,
+			// so leaving it out is not a rounding difference -- it changes which channel of a
+			// per-channel log curve gets compressed, and it was measured as a picture ~0.7
+			// stops flatter than Unreal at both ends of the range.
+			const float3x3 BlueCorrect = (float3x3)NTMOBlueCorrectAP1;
+			const float3x3 BlueCorrectInv = (float3x3)NTMOBlueCorrectInvAP1;
+			const float Blue = saturate(NTMOBlueCorrection);
+
+			float3 FilmAP1 = lerp(ColorAP1, mul(BlueCorrect, ColorAP1), Blue);
+			FilmAP1 = NTMO_UnrealFilmToneMap(FilmAP1);
+			FilmAP1 = lerp(FilmAP1, mul(BlueCorrectInv, FilmAP1), Blue);
+
+			RWOutputLUT[DispatchThreadId] = float4(max(0.0f, mul((float3x3)NTMOFromAP1, FilmAP1)), 1.0f);
 			return;
 		}
 

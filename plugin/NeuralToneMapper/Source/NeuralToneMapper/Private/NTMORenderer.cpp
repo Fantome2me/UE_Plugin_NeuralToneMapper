@@ -144,6 +144,11 @@ static TAutoConsoleVariable<float> CVarNTMOMatchHi(
 	-1000.0f,
 	TEXT("Upper edge of the allowed low-frequency window, in stops (default from settings)."),
 	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOMatchBias(
+	TEXT("r.NTMO.MatchBias"),
+	-1000.0f,
+	TEXT("Stops added to the match window at the bright end (default from settings)."),
+	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOMatchStrength(
 	TEXT("r.NTMO.MatchStrength"),
 	-1.0f,
@@ -354,6 +359,7 @@ public:
 		SHADER_PARAMETER(float, NTMORatioLo)
 		SHADER_PARAMETER(float, NTMORatioHi)
 		SHADER_PARAMETER(float, NTMORatioStrength)
+		SHADER_PARAMETER(float, NTMOMatchHighlightBias)
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -1573,6 +1579,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 	float MatchLo = MatchSettings->MatchWindowLoStops;
 	float MatchHi = MatchSettings->MatchWindowHiStops;
 	float MatchStrength = MatchSettings->MatchStrength;
+	float MatchHighlightBias = MatchSettings->MatchHighlightBiasStops;
 	{
 		const float LoOverride = CVarNTMOMatchLo.GetValueOnRenderThread();
 		const float HiOverride = CVarNTMOMatchHi.GetValueOnRenderThread();
@@ -1580,6 +1587,8 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		if (LoOverride != -1000.0f) { MatchLo = LoOverride; }
 		if (HiOverride != -1000.0f) { MatchHi = HiOverride; }
 		if (StrengthOverride >= 0.0f) { MatchStrength = StrengthOverride; }
+		const float BiasOverride = CVarNTMOMatchBias.GetValueOnRenderThread();
+		if (BiasOverride != -1000.0f) { MatchHighlightBias = BiasOverride; }
 	}
 	// A degenerate window (Lo > Hi) would make clamp() undefined; enforce the ordering.
 	if (MatchLo > MatchHi)
@@ -1714,6 +1723,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		PassParameters->NTMORatioLo = MatchLo;
 		PassParameters->NTMORatioHi = MatchHi;
 		PassParameters->NTMORatioStrength = FMath::Clamp(MatchStrength, 0.0f, 1.0f);
+		PassParameters->NTMOMatchHighlightBias = MatchHighlightBias;
 
 		// Diagnostic override, see r.NTMO.DebugReference. Both values bypass the decode, so
 		// the capture is the LUT itself and the comparison against Unreal is exact.

@@ -111,6 +111,19 @@ float NTMORatioLo;
 float NTMORatioHi;
 /** 0 leaves the decode untouched, 1 applies the full low-frequency trim. */
 float NTMORatioStrength;
+/**
+ * Stops added to the window at the bright end of the range.
+ *
+ * A single window can only shift the whole picture up or down, because it is the same
+ * number for a shadow and for a lamp. Measured on the Underground interior the reference
+ * sits ~0.7 stops above Unreal in the shadows and level with it in the highlights, so a flat
+ * window either left the haze in or dimmed the whole frame trying to remove it. This makes
+ * the window a function of the cell's reference luminance instead: `Lo/Hi` at the dark end
+ * is the shadow window, `Lo/Hi + bias` at the bright end is the highlight window. That is
+ * what lets the correction ADD contrast -- deepen shadows, keep the highlights -- instead of
+ * only moving exposure.
+ */
+float NTMOMatchHighlightBias;
 
 // INPUT SIGNATURE MUST MATCH ScreenPass.usf
 // -----------------------------------------
@@ -203,7 +216,14 @@ void MainPS(
 				// put 1% of its darkest pixels below 1/255 where Unreal puts 100%). The
 				// range is now an order of magnitude lower, so it only protects true black.
 				const float Guard = smoothstep(0.00015f, 0.0015f, RatioLow.a);
-				const float3 Target = clamp(RatioLow.rgb, NTMORatioLo, NTMORatioHi);
+				// Tone-dependent window: shadows get the plain window, highlights get the
+				// window plus the bias. The two knots are a broad "dark / not dark" split,
+				// not a black point -- anything above 0.06 reference luminance is "bright"
+				// for the purpose of choosing the window.
+				const float Bright = smoothstep(0.004f, 0.060f, RatioLow.a);
+				const float WLo = NTMORatioLo + NTMOMatchHighlightBias * Bright;
+				const float WHi = NTMORatioHi + NTMOMatchHighlightBias * Bright;
+				const float3 Target = clamp(RatioLow.rgb, WLo, WHi);
 				// +/-3 stops is a backstop against a degenerate cell, not a tuning knob; the
 				// window above is what decides how much correction is asked for.
 				const float3 Trim = clamp((Target - RatioLow.rgb) * NTMORatioStrength,
