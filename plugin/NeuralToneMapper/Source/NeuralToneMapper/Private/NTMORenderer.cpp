@@ -2256,6 +2256,25 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		// AddDrawScreenPass is what Unreal's own post process passes use; it sets up the
 		// screen pass viewports, vertex shader and pipeline state through the same path
 		// the engine's tonemapper takes.
+		//
+		// 1.1.21: one-shot dump of the BRANCH FLAGS, because the image changed by 8.6x in
+		// the shadows (r.NTMO.Neural 1 vs 0, Lvl_ThirdPerson) while the logged global knot
+		// table was IDENTICAL in both runs. Whatever decides those shadows is therefore not
+		// the global curve -- it is one of the switches below, and guessing which one has
+		// already cost several rounds.
+		{
+			static bool bDumpedPaths = false;
+			if (!bDumpedPaths)
+			{
+				bDumpedPaths = true;
+				UE_LOG(LogTemp, Warning,
+					TEXT("[NTMO] PATHS llf=%d local=%d llfMix=%.2f localEnabled=%d lutRef=%d lightMap=%d ratioLow=%d neural=%d"),
+					UseLLF ? 1 : 0, bLocalOperator ? 1 : 0, PassParameters->LLFMix,
+					PassParameters->NTMOLocalEnabled, PassParameters->NTMOLutReferenceEnabled,
+					PassParameters->NTMOLightMapEnabled, PassParameters->NTMORatioLowEnabled,
+					CVarNTMONeuralOverride.GetValueOnRenderThread());
+			}
+		}
 		AddDrawScreenPass(
 			GraphBuilder,
 			RDG_EVENT_NAME("NTMO::Tonemap"),
