@@ -230,6 +230,20 @@ public:
 		SHADER_PARAMETER(float, NTMOColorCorrectionShadowsMax)
 		SHADER_PARAMETER(float, NTMOColorCorrectionHighlightsMin)
 		SHADER_PARAMETER(float, NTMOColorCorrectionHighlightsMax)
+		// 1.1.8 step 1 - PLUMBING ONLY. Declared on both sides and deliberately never
+		// assigned: every value keeps its zero-initialised default and no shader code reads
+		// them yet. The point is to prove the parameter block binds without moving the 1.1.7
+		// image by a single code value, before any behaviour is hung off it.
+		SHADER_PARAMETER(float, NTMOWhiteBalanceEnabled)
+		SHADER_PARAMETER(float, NTMOWhiteTemp)
+		SHADER_PARAMETER(float, NTMOWhiteTint)
+		SHADER_PARAMETER(float, NTMOTemperatureWhiteBalance)
+		SHADER_PARAMETER(float, NTMOFilmCurveMatch)
+		SHADER_PARAMETER(FVector4f, NTMOFilmPP)
+		SHADER_PARAMETER(float, NTMOFilmPPWhiteClip)
+		SHADER_PARAMETER(FVector4f, NTMOFilmDefault)
+		SHADER_PARAMETER(float, NTMOFilmDefaultWhiteClip)
+		SHADER_PARAMETER(float, NTMOFilmCurveMaxStops)
 		SHADER_PARAMETER(int32, NTMOLutSize)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<float4>, RWOutputLUT)
 	END_SHADER_PARAMETER_STRUCT()
@@ -903,6 +917,13 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 				PassParameters->NTMOColorCorrectionHighlightsMin = 0.5f;
 				PassParameters->NTMOColorCorrectionHighlightsMax = 1.0f;
 			}
+
+			// ---- White balance (1.1.9) ------------------------------------
+			// Read the value the post process volume actually resolves to. At the engine
+			// default (6500 K / tint 0) the shader matrix is the identity, so this changes
+			// nothing for a neutral project and needs no switch.
+			PassParameters->NTMOWhiteTemp = FMath::Clamp(PP.WhiteTemp, 1000.0f, 20000.0f);
+			PassParameters->NTMOWhiteTint = FMath::Clamp(PP.WhiteTint, -1.0f, 1.0f);
 		}
 
 		PassParameters->NTMOLutSize = LutSize;
