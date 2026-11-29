@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "HAL/ThreadSafeBool.h"
 #include "RenderGraphResources.h"
+#include "SceneTexturesConfig.h"
 #include "NTMOPolicy.h"
 #include "NTMOTypes.h"
 
@@ -54,8 +55,43 @@ public:
 		const FPostProcessMaterialInputs& Inputs,
 		FScreenPassRenderTarget& Output);
 
+	/**
+	 * Builds the illumination map for one view. Render thread, called from the view
+	 * extension's PrePostProcessPass_RenderThread -- i.e. while the GBuffer and the lit
+	 * scene colour still exist and before anything has been tonemapped.
+	 *
+	 * The result lives in this frame's render graph and is collected again by AddPasses()
+	 * for the same view. Nothing is allocated for the next frame and there is no readback.
+	 */
+	void AddSceneLightMap(
+		FRDGBuilder& GraphBuilder,
+		const FSceneView& View,
+		TRDGUniformBufferRef<FSceneTextureUniformParameters> SceneTextures);
+
 private:
 	FNTMOContextProvider ContextProvider;
+
+	/**
+	 * The illumination map, extracted from the frame that built it.
+	 *
+	 * Deliberately NOT a raw FRDGTextureRef carried between the two calls: RDG resources
+	 * only valid inside the graph that created them, and one game frame can run more than
+	 * one render graph (a level load, a second viewport, a re-render). A cached FRDG
+	 * pointer then belongs to a graph that no longer exists, which RDG reports as
+	 * "registered with pass NTMO::Tonemap is not part of the graph" -- observed exactly
+	 * once per level load while this was a raw pointer. A pooled render target outlives its
+	 * frame and can be registered into any later graph, at the cost of one frame of latency
+	 * on a quantity that is smooth in both space and time.
+	 */
+	TRefCountPtr<IPooledRenderTarget> LightMapPooled;
+
+	/** Extent of LightMapPooled, for the resize check and the diagnostics. */
+	FIntPoint LightMapPooledExtent = FIntPoint(0, 0);
+
+	bool bLoggedLightMapOnce = false;
+
+	/** Registers the pooled illumination map into this graph, or null if there is none yet. */
+	FRDGTextureRef FindLightMap(FRDGBuilder& GraphBuilder) const;
 
 	/** Always available. This is what runs today. */
 	TUniquePtr<FNTMOCurvePolicyAnalytic> AnalyticPolicy;

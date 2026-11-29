@@ -146,9 +146,9 @@ static TAutoConsoleVariable<float> CVarNTMOMatchHi(
 	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOMatchRefContrast(
 	TEXT("r.NTMO.MatchRefContrast"),
-	1.0f,
+	-1.0f,
 	TEXT("Scale on the measured contrast correction applied to the reference response.\n")
-	TEXT("0 disables it, so the raw film-curve port can be compared against Unreal directly."),
+	TEXT("-1: follow the project settings (default), 0: the raw film-curve port, >0: multiply it."),
 	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOMatchBiasStart(
 	TEXT("r.NTMO.MatchBiasStart"),
@@ -188,6 +188,46 @@ static TAutoConsoleVariable<int32> CVarNTMOMatchRef(
 	-1,
 	TEXT("Reference for the low-frequency match.\n")
 	TEXT("-1: follow settings (default), 0: the plugin's own LUT path, 1: Unreal's film-curve LUT"),
+	ECVF_RenderThreadSafe);
+
+// ---------------------------------------------------------------------------
+// 1.1.12 illumination map (see NTMOLightMap.usf)
+//
+// The gate that decides where the decoder's shadow response is preserved used to be a
+// threshold on the reference's own luminance, which cannot tell a shadow from a dark
+// material. These cvars control the replacement: radiance over albedo, read from the
+// scene textures before post processing.
+// ---------------------------------------------------------------------------
+static TAutoConsoleVariable<int32> CVarNTMOLightMap(
+	TEXT("r.NTMO.LightMap"),
+	-1,
+	TEXT("Use the albedo-normalised illumination map to gate the tonal match.\n")
+	TEXT("-1: follow settings (default), 0: off (luminance-only fallback), 1: on"),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOLightUnlitLo(
+	TEXT("r.NTMO.LightUnlitLo"),
+	-1.0f,
+	TEXT("Illumination below which a cell reads as 'no light arrives' (default from settings)."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOLightUnlitHi(
+	TEXT("r.NTMO.LightUnlitHi"),
+	-1.0f,
+	TEXT("Illumination above which a cell reads as fully lit (default from settings)."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<int32> CVarNTMODebugLightMap(
+	TEXT("r.NTMO.DebugLightMap"),
+	0,
+	TEXT("0: normal. 1: output the 'unlit' gate. 2: output log2(illumination) remapped.\n")
+	TEXT("Captured through the normal screenshot path, which is how the thresholds get calibrated."),
+	ECVF_RenderThreadSafe);
+
+// Chroma compensation on the decode path only. The LUT path has had its own
+// (ChromaCompensation) since 1.0.7; the decode path never had one, which is why it reads
+// hazier than the LUT at the same measured lightness.
+static TAutoConsoleVariable<float> CVarNTMODecodeChroma(
+	TEXT("r.NTMO.DecodeChroma"),
+	-1.0f,
+	TEXT("Chroma compensation for the decode path (default from settings)."),
 	ECVF_RenderThreadSafe);
 
 extern int32 NTMO_GetRequestedEnable();
@@ -379,6 +419,14 @@ public:
 		SHADER_PARAMETER(float, NTMOMatchHighlightBias)
 		SHADER_PARAMETER(float, NTMOMatchBiasStart)
 		SHADER_PARAMETER(float, NTMOMatchBiasEnd)
+		// 1.1.12 illumination map: where the decoder's shadow response is preserved.
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, NTMOLightMap)
+		SHADER_PARAMETER_SAMPLER(SamplerState, NTMOLightMapSampler)
+		SHADER_PARAMETER(int32, NTMOLightMapEnabled)
+		SHADER_PARAMETER(float, NTMOMatchGuardDarkLo)
+		SHADER_PARAMETER(float, NTMOMatchGuardDarkHi)
+		SHADER_PARAMETER(int32, NTMODebugLightMap)
+		SHADER_PARAMETER(float, NTMOChromaAmount)
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -441,6 +489,43 @@ public:
 };
 
 IMPLEMENT_GLOBAL_SHADER(FNTMORatioLowCS, "/NTMO/Private/NTMORatio.usf", "MainCS_RatioLow", SF_Compute);
+
+// ---------------------------------------------------------------------------
+// 1.1.12: illumination map (see NTMOLightMap.usf for why luminance alone cannot
+// separate a shadow from a dark material)
+//
+// One dispatch at 1/64 of the frame, 8 point taps, run from the view extension's
+// PrePostProcessPass hook. It is the only pass in the plugin that reads GBufferC, and it
+// reads it through the scene texture uniform buffer the post processing inputs already
+// carry -- so there is no extra copy and no extra render target of the plugin's own.
+// ---------------------------------------------------------------------------
+class FNTMOLightMapCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FNTMOLightMapCS);
+	SHADER_USE_PARAMETER_STRUCT(FNTMOLightMapCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		// View.OneOverPreExposure, and nothing else.
+		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+		SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FSceneTextureUniformParameters, SceneTexturesStruct)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float4>, NTMOEyeAdaptationBuffer)
+		SHADER_PARAMETER(int32, NTMOApplyExposure)
+		SHADER_PARAMETER(FVector4f, NTMOSceneRect)
+		SHADER_PARAMETER(float, NTMOAlbedoFloor)
+		SHADER_PARAMETER(float, NTMOUnlitLo)
+		SHADER_PARAMETER(float, NTMOUnlitHi)
+		SHADER_PARAMETER(int32, NTMOHasGBuffer)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, RWNTMOLightMap)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return true;
+	}
+};
+
+IMPLEMENT_GLOBAL_SHADER(FNTMOLightMapCS, "/NTMO/Private/NTMOLightMap.usf", "MainCS_LightMap", SF_Compute);
 
 // ---------------------------------------------------------------------------
 // Local operator shaders (guide gain + half-resolution Laplacian pyramid)
@@ -742,6 +827,151 @@ FString FNTMORenderer::GetStatusString() const
 		Ctx.Intensity);
 }
 
+FRDGTextureRef FNTMORenderer::FindLightMap(FRDGBuilder& GraphBuilder) const
+{
+	if (!LightMapPooled.IsValid())
+	{
+		return nullptr;
+	}
+
+	// Registering the pooled target as an external texture is what makes it legal to read
+	// in a graph that did not create it. It is one frame old by construction (the extraction
+	// that produced it completes when its own graph executes), and the map is low-frequency
+	// in space and time, so one frame of latency cannot be seen.
+	return GraphBuilder.RegisterExternalTexture(LightMapPooled, TEXT("NTMO.LightMap"));
+}
+
+void FNTMORenderer::AddSceneLightMap(
+	FRDGBuilder& GraphBuilder,
+	const FSceneView& View,
+	TRDGUniformBufferRef<FSceneTextureUniformParameters> SceneTextures)
+{
+	check(IsInRenderingThread());
+
+	// One-shot diagnostics: the first few calls report exactly which precondition decided,
+	// because "no illumination map" looks identical on screen whether the hook never ran,
+	// the view was too small, or the scene textures were missing.
+	{
+		static int32 DiagnosticCount = 0;
+		if (DiagnosticCount < 3)
+		{
+			++DiagnosticCount;
+			UE_LOG(LogTemp, Log,
+				TEXT("[NTMO] LightMap call %d: active=%d sceneTextures=%d view=%dx%d"),
+				DiagnosticCount, bCachedEnabled ? 1 : 0, SceneTextures != nullptr ? 1 : 0,
+				View.UnconstrainedViewRect.Width(), View.UnconstrainedViewRect.Height());
+		}
+	}
+
+	if (!bCachedEnabled || SceneTextures == nullptr)
+	{
+		return;
+	}
+
+	const UNTMOSettings* Settings = GetDefault<UNTMOSettings>();
+	if (Settings == nullptr)
+	{
+		return;
+	}
+
+	const int32 LightMapOverride = CVarNTMOLightMap.GetValueOnRenderThread();
+	const bool bLightMap = (LightMapOverride < 0)
+		? Settings->bUseSceneLightMap
+		: (LightMapOverride != 0);
+	if (!bLightMap)
+	{
+		return;
+	}
+
+	// FSceneView in 5.8 no longer exposes a bare ViewRect: UnconstrainedViewRect is the
+	// raw view size in pixels, which is the rect the scene textures are addressed in.
+	const FIntRect ViewRect = View.UnconstrainedViewRect;
+	const FIntPoint ViewSize = ViewRect.Size();
+	if (ViewSize.X < 16 || ViewSize.Y < 16)
+	{
+		return;
+	}
+
+	const FIntPoint LightMapExtent(
+		FMath::Max(1, ViewSize.X / 8),
+		FMath::Max(1, ViewSize.Y / 8));
+
+	FRDGTextureRef LightMapTexture = GraphBuilder.CreateTexture(
+		FRDGTextureDesc::Create2D(LightMapExtent, PF_FloatRGBA, FClearValueBinding::None,
+			TexCreate_ShaderResource | TexCreate_UAV),
+		TEXT("NTMO.LightMap"));
+
+	FRDGBufferRef EyeAdaptationBuffer = GetEyeAdaptationBuffer(GraphBuilder, View);
+	if (EyeAdaptationBuffer == nullptr)
+	{
+		// No adaptation yet (first frame, or a view that does not adapt). Exposure 1 keeps
+		// the map usable; the thresholds are exposure-normalised, so a wrong exposure only
+		// shifts where the ramp sits, it does not corrupt the ratio itself.
+		const float Identity[4] = { 1.0f, 0.0f, 0.0f, 0.0f };
+		EyeAdaptationBuffer = CreateStructuredBuffer(
+			GraphBuilder, TEXT("NTMO.EyeAdaptation.Identity"), sizeof(float), 4,
+			Identity, sizeof(Identity), ERDGInitialDataFlags::None);
+	}
+
+	float UnlitLo = Settings->LightUnlitLo;
+	float UnlitHi = Settings->LightUnlitHi;
+	{
+		const float LoOverride = CVarNTMOLightUnlitLo.GetValueOnRenderThread();
+		const float HiOverride = CVarNTMOLightUnlitHi.GetValueOnRenderThread();
+		if (LoOverride >= 0.0f) { UnlitLo = LoOverride; }
+		if (HiOverride >= 0.0f) { UnlitHi = HiOverride; }
+	}
+	if (UnlitLo > UnlitHi)
+	{
+		const float Swap = UnlitLo;
+		UnlitLo = UnlitHi;
+		UnlitHi = Swap;
+	}
+
+	FNTMOLightMapCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FNTMOLightMapCS::FParameters>();
+	PassParameters->View = View.ViewUniformBuffer;
+	PassParameters->SceneTexturesStruct = SceneTextures;
+	PassParameters->NTMOEyeAdaptationBuffer = GraphBuilder.CreateSRV(EyeAdaptationBuffer);
+	PassParameters->NTMOApplyExposure = 1;
+	PassParameters->NTMOSceneRect = FVector4f(
+		(float)ViewRect.Min.X, (float)ViewRect.Min.Y,
+		(float)ViewSize.X, (float)ViewSize.Y);
+	PassParameters->NTMOAlbedoFloor = FMath::Clamp(Settings->LightAlbedoFloor, 1.0e-4f, 0.5f);
+	PassParameters->NTMOUnlitLo = FMath::Max(UnlitLo, 0.0f);
+	PassParameters->NTMOUnlitHi = FMath::Max(UnlitHi, PassParameters->NTMOUnlitLo + 1.0e-4f);
+	// The mobile renderer has no GBufferC, and a null texture in the uniform buffer would
+	// be sampled as the engine's 1x1 fallback. The flag makes the map neutral there so the
+	// tonemapper falls back to its luminance-only gate instead of trusting garbage.
+	PassParameters->NTMOHasGBuffer =
+		(View.GetFeatureLevel() >= ERHIFeatureLevel::SM5) ? 1 : 0;
+	PassParameters->RWNTMOLightMap = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(LightMapTexture));
+
+	TShaderMapRef<FNTMOLightMapCS> LightMapShader(GetGlobalShaderMap(View.GetFeatureLevel()));
+	FComputeShaderUtils::AddPass(
+		GraphBuilder,
+		RDG_EVENT_NAME("NTMO::LightMap(%dx%d)", LightMapExtent.X, LightMapExtent.Y),
+		LightMapShader,
+		PassParameters,
+		FComputeShaderUtils::GetGroupCount(LightMapExtent, 8));
+
+	// Hand the result over as a pooled target rather than a raw RDG reference. Extraction
+	// completes when this graph executes, so AddPasses() of the SAME frame still sees the
+	// previous map -- deliberately: it is the only way to keep a texture alive across graphs
+	// in a frame, and a low-frequency map one frame old is indistinguishable from a fresh
+	// one. See the note on LightMapPooled in the header for the crash this avoids.
+	GraphBuilder.QueueTextureExtraction(LightMapTexture, &LightMapPooled);
+	LightMapPooledExtent = LightMapExtent;
+
+	if (!bLoggedLightMapOnce)
+	{
+		bLoggedLightMapOnce = true;
+		UE_LOG(LogTemp, Log,
+			TEXT("[NTMO] Illumination map %dx%d from GBufferC/SceneColor (view %dx%d, unlit ramp %.4f..%.4f)"),
+			LightMapExtent.X, LightMapExtent.Y, ViewSize.X, ViewSize.Y,
+			PassParameters->NTMOUnlitLo, PassParameters->NTMOUnlitHi);
+	}
+}
+
 FScreenPassTexture FNTMORenderer::AddPasses(
 	FRDGBuilder& GraphBuilder,
 	const FSceneView& View,
@@ -973,7 +1203,16 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			// them switched off -- that is the whole point of measuring against it.
 			PassParameters->NTMOExpandGamut = (bExpandGamut || bReference != 0) ? PP.ExpandGamut : 0.0f;
 			PassParameters->NTMOReferenceLut = bReference;
-			PassParameters->NTMOMatchRefContrast = CVarNTMOMatchRefContrast.GetValueOnRenderThread();
+			{
+				// The window no longer carries the project-to-project correction (1.1.12), so
+				// whatever contrast the reference is missing has to be in the reference. This
+				// is the single knob that stands in for "the film-curve port is flatter than
+				// the engine's response"; the cvars override it for one session.
+				const float RefContrastOverride = CVarNTMOMatchRefContrast.GetValueOnRenderThread();
+				PassParameters->NTMOMatchRefContrast = (RefContrastOverride >= 0.0f)
+					? RefContrastOverride
+					: FMath::Clamp(GetDefault<UNTMOSettings>()->MatchReferenceContrast, 0.0f, 4.0f);
+			}
 
 			auto ToV4f = [](const FVector4& V)
 			{
@@ -1754,6 +1993,27 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		PassParameters->NTMOMatchHighlightBias = MatchHighlightBias;
 		PassParameters->NTMOMatchBiasStart = MatchBiasStart;
 		PassParameters->NTMOMatchBiasEnd = MatchBiasEnd;
+
+		// ---- Illumination map (1.1.12) -------------------------------------
+		// Built by AddSceneLightMap() earlier this frame from GBufferC and the lit scene
+		// colour. When it is missing (forward shading, mobile, a view that arrived after
+		// the pre-post-process hook) the shader falls back to the luminance-only ramp, so
+		// this is an improvement path and never a hard dependency.
+		const FRDGTextureRef LightMapTexture = FindLightMap(GraphBuilder);
+		PassParameters->NTMOLightMap = LightMapTexture != nullptr ? LightMapTexture : SceneColor.Texture;
+		PassParameters->NTMOLightMapSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+		PassParameters->NTMOLightMapEnabled = LightMapTexture != nullptr ? 1 : 0;
+		PassParameters->NTMOMatchGuardDarkLo = FMath::Max(MatchSettings->MatchGuardDarkLo, 0.0f);
+		PassParameters->NTMOMatchGuardDarkHi = FMath::Max(MatchSettings->MatchGuardDarkHi,
+			PassParameters->NTMOMatchGuardDarkLo + 1.0e-5f);
+		PassParameters->NTMODebugLightMap = LightMapTexture != nullptr
+			? CVarNTMODebugLightMap.GetValueOnRenderThread() : 0;
+		{
+			const float ChromaOverride = CVarNTMODecodeChroma.GetValueOnRenderThread();
+			PassParameters->NTMOChromaAmount = FMath::Clamp(
+				(ChromaOverride >= 0.0f) ? ChromaOverride : MatchSettings->DecodeChromaCompensation,
+				0.0f, 1.0f);
+		}
 
 		// Diagnostic override, see r.NTMO.DebugReference. Both values bypass the decode, so
 		// the capture is the LUT itself and the comparison against Unreal is exact.

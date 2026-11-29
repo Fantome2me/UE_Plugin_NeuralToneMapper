@@ -7,7 +7,9 @@
 #include "SceneViewExtension.h"
 
 class FNTMORenderer;
+class FRDGBuilder;
 struct FPostProcessMaterialInputs;
+struct FPostProcessingInputs;
 
 /**
  * Hooks into the post processing chain at ReplacingTonemapper.
@@ -33,6 +35,15 @@ public:
 		const FSceneView& InView,
 		FPostProcessingPassDelegateArray& InOutPassCallbacks,
 		bool bIsPassEnabled) override;
+	/**
+	 * Runs before any post processing pass, which is the only point in the frame where the
+	 * GBuffer and the untoched lit scene colour are both available: the tonal match needs
+	 * both to tell a shadow from a dark material (see NTMOLightMap.usf).
+	 */
+	virtual void PrePostProcessPass_RenderThread(
+		FRDGBuilder& GraphBuilder,
+		const FSceneView& InView,
+		const FPostProcessingInputs& Inputs) override;
 	//~ End ISceneViewExtension
 
 private:

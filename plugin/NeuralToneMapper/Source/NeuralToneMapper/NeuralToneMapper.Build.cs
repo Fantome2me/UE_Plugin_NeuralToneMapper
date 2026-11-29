@@ -8,6 +8,14 @@ public class NeuralToneMapper : ModuleRules
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 
+		// The Renderer module keeps one header a plugin cannot see from its public include
+		// path: PostProcess/PostProcessInputs.h, which is how the engine hands a
+		// view extension the pre-post-process scene textures. Only that struct is used
+		// (the illumination map reads GBufferC and scene colour through it), and the header
+		// itself is two lines, so the coupling is as narrow as it can be made without
+		// forking the engine. Everything else comes in through public Renderer headers.
+		PrivateIncludePaths.Add(EngineDirectory + "/Source/Runtime/Renderer/Internal");
+
 		PublicDependencyModuleNames.AddRange(new string[]
 		{
 			"Core",

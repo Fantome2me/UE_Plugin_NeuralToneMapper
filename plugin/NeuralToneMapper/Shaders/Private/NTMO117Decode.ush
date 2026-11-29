@@ -68,3 +68,33 @@ float3 NTMO117Decode(float3 scene, float3 reconstruction)
 	float peak = max(restored.r, max(restored.g, restored.b));
 	return restored * min(exp2(lift), rcp(max(peak, 1e-8)));
 }
+
+/**
+ * Give chroma back exactly where the display has luminance headroom.
+ *
+ * The LUT path (NTMOColorGrading.ush) has had this since 1.0.7; the decode path never
+ * did, and that is why the decode reads hazier than the LUT at the same measured
+ * lightness. Compressing luminance costs colourfulness -- in a perceptually uniform
+ * space chroma has to rise as lightness falls for a colour to keep looking as colourful
+ * (Hunt effect) -- so an image whose low end is compressed, which is exactly what the
+ * `lift` and `toe` stages of this decode do, loses saturation in its own shadows.
+ *
+ * The scaling by headroom is the important part: it vanishes at the display peak, so it
+ * cannot inflate (or clip) a highlight that is already there. That is the difference
+ * between this and a saturation slider.
+ *
+ * Applied by the tonemapper AFTER the low-frequency trim, never before: the trim pulls
+ * the decode onto the reference's colour, so a boost baked into the decode would simply
+ * be measured by NTMORatio.usf and cancelled.
+ */
+float3 NTMO_DecodeChromaCompensate(float3 Color, float Amount, float PeakLinear)
+{
+	if (Amount <= 0.0f)
+	{
+		return Color;
+	}
+
+	const float Lum = dot(Color, float3(0.2126, 0.7152, 0.0722));
+	const float Room = saturate(1.0 - Lum / max(PeakLinear, 1.0e-4));
+	return max(Lum + (Color - Lum) * (1.0 + Amount * Room), 0.0);
+}

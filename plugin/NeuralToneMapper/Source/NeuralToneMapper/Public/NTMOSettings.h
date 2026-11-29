@@ -36,7 +36,7 @@ public:
 	 * Master switch. When enabled the plugin replaces Unreal's built-in tone mapper
 	 * (the engine's tonemapping pass and combined LUT are skipped entirely).
 	 */
-	UPROPERTY(config, EditAnywhere, Category = "General", meta = (DisplayName = "AI 动态色调映射 (Enable AI Tone Mapping)"))
+	UPROPERTY(config, EditAnywhere, Category = "General", meta = (DisplayName = "AI 鍔ㄦ€佽壊璋冩槧灏?(Enable AI Tone Mapping)"))
 	bool bEnabled = false;
 
 	/** How the per-frame curve is produced. */
@@ -357,9 +357,16 @@ public:
 	 * Bottom edge of the window, in stops relative to Unreal's response. Negative values
 	 * let the plugin sit that much DARKER than Unreal before the correction pulls it back
 	 * up, so a small under-exposure is tolerated rather than forced.
+	 *
+	 * 1.1.12 default is 0: the plugin is no longer pushed below Unreal at all. The negative
+	 * window that shipped in 1.1.10/1.1.11 (Lo -0.30 / Hi -0.20) was calibrated on one
+	 * level and, on every other level, moved whole frames down by a quarter of a stop --
+	 * measured on Lvl_ThirdPerson as -0.255 stops per 1/8 cell with the shadows themselves
+	 * rendering correctly. A per-project offset standing in for a curve error is not a
+	 * setting; the curve error is fixed where it lives (Match Reference Contrast).
 	 */
 	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "-1.5", ClampMax = "0.0", DisplayName = "Window Bottom (stops)"))
-	float MatchWindowLoStops = -0.30f;
+	float MatchWindowLoStops = 0.0f;
 
 	/**
 	 * Top edge of the window, in stops. 0 forces the low-frequency response to land
@@ -368,7 +375,7 @@ public:
 	 * "keeps the model's look".
 	 */
 	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "-0.25", ClampMax = "1.0", DisplayName = "Window Top (stops)"))
-	float MatchWindowHiStops = -0.20f;
+	float MatchWindowHiStops = 0.0f;
 
 	/** 0 leaves the decode untouched, 1 applies the full trim. Fractional to fade it in. */
 	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "0.0", ClampMax = "1.0", DisplayName = "Match Strength"))
@@ -377,16 +384,12 @@ public:
 	/**
 	 * Stops added to the window at the BRIGHT end of the range.
 	 *
-	 * One number cannot fix both ends. Measured against Unreal on the Underground interior,
-	 * this plugin's reference response sits about 0.7 stops high in the shadows and level
-	 * with Unreal in the highlights; a flat window therefore either keeps the haze or dims
-	 * the whole picture trying to remove it. With a bias the window slides: the shadow end
-	 * uses Lo/Hi as given, the highlight end uses Lo/Hi + bias. A positive bias holds the
-	 * highlights while the shadows are pulled down -- the difference between removing a veil
-	 * and lowering the exposure.
+	 * Meaningless while the window is neutral (Lo == Hi): it was there to stop the negative
+	 * window from dimming highlights together with the shadows. Kept so a project that
+	 * deliberately restores an asymmetric window still has the knob.
 	 */
 	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "-0.50", ClampMax = "0.60", DisplayName = "Highlight Window Bias (stops)"))
-	float MatchHighlightBiasStops = 0.25f;
+	float MatchHighlightBiasStops = 0.0f;
 
 	/**
 	 * Reference luminance at which the highlight bias is zero, and where it is fully
@@ -417,6 +420,104 @@ public:
 	 */
 	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (DisplayName = "Match Against Unreal Film Curve"))
 	bool bMatchAgainstUnrealCurve = true;
+
+	// -----------------------------------------------------------------------
+	// How far the reference is from the engine's response (1.1.12)
+	//
+	// The reference LUT is Unreal's film curve, ported and baked through this project's
+	// grading. Measured on a 1/8 grid against Unreal's own output it is FLATTER than the
+	// engine: about +0.67 stops high at 0.005 reference luminance and -0.19 low at 0.3,
+	// because the port omits the RRT's luminance-neutral chroma prelude (glow, red
+	// modifier) and because Unreal's toe is steeper than a straight solve reproduces.
+	//
+	// 1.1.10/1.1.11 compensated by pushing the whole plugin below the reference with a
+	// negative window. That is a constant offset, so it darkened every level that did not
+	// need it. This is the correction moved to where the error is: the reference's own
+	// response, as a function of level, before anything is compared against it.
+	// -----------------------------------------------------------------------
+
+	/**
+	 * Scale on the reference's own contrast correction: 0.11 stop of darkening per stop
+	 * below the 18% pivot (saturating at 6 stops) and 0.19 stop of lift above it.
+	 *
+	 * MEASURED, not chosen. Rendered directly (r.NTMO.DebugReference 1) and compared against
+	 * Unreal on a pinned camera, the ported film curve lands, with 1.35 in place:
+	 *
+	 *   Underground/Main_Level  +0.25 stops mean, +0.39 at 0.01..0.03 output, +0.79 at 0.002..0.01
+	 *   ThirdPerson/Lvl_Third   -0.02 stops mean, i.e. already right
+	 *
+	 * No single value is right for both: the two levels resolve different film parameters
+	 * (toe 0.575 and white clip 0.04 against toe 0.5), and the port's error grows with them.
+	 * 1.9 splits the residual -- neither level is more than about a quarter stop away, instead
+	 * of one being exact and the other a quarter stop bright or dark.
+	 *
+	 * The real fix is to stop guessing here and make the reference exact by evaluating the
+	 * engine's own FilmToneMap and grading instead of a port, at which point this becomes 1.0.
+	 * Until then this is the honest knob, and it is a curve rather than the constant offset
+	 * the window used to carry.
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "0.0", ClampMax = "4.0", DisplayName = "Match Reference Contrast"))
+	float MatchReferenceContrast = 1.9f;
+
+	/**
+	 * Reference-luminance ramp for the "is this cell dark" half of the shadow gate.
+	 *
+	 * Below DarkLo a cell is fully dark and above DarkHi it is not dark at all. Paired in
+	 * the shader with the illumination map, which supplies the other half ("is any light
+	 * arriving"), so only cells that are both dark and unlit are protected from the trim.
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "0.0", ClampMax = "0.20", DisplayName = "Guard Dark Below (reference luma)"))
+	float MatchGuardDarkLo = 0.0015f;
+
+	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "0.001", ClampMax = "0.30", DisplayName = "Guard Dark Above (reference luma)"))
+	float MatchGuardDarkHi = 0.02f;
+
+	// -----------------------------------------------------------------------
+	// Illumination map (1.1.12)
+	//
+	// Deciding where the decoder's shadow response is welcome needs to know whether a
+	// pixel is dark because nothing is lighting it or because its material is dark. That
+	// is radiance over albedo, and the plugin reads both from the scene textures before
+	// post processing (GBufferC for albedo, scene colour for the lit result).
+	// -----------------------------------------------------------------------
+
+	/** Use the illumination map to gate the tonal match. Off falls back to luminance only. */
+	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (DisplayName = "Use Scene Illumination Map"))
+	bool bUseSceneLightMap = true;
+
+	/** Reflectance floor used when dividing by albedo, so a black material cannot divide by ~0. */
+	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "0.0001", ClampMax = "0.5", DisplayName = "Albedo Floor"))
+	float LightAlbedoFloor = 0.02f;
+
+	/**
+	 * Illumination (exposure-normalised radiance over albedo) below which a cell counts as
+	 * receiving no light, and above which it counts as lit.
+	 *
+	 * The scale is the one the tone curve sees: 0.18 is "a white surface would read as
+	 * middle grey", so 0.01 is roughly a surface reflecting 1/18th of that. Because it is
+	 * normalised by the same exposure the tonemapper applies, these do not need retuning
+	 * per project -- r.NTMO.DebugLightMap 1 renders the resulting gate so it can be
+	 * checked against a real frame.
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "0.0", ClampMax = "1.0", DisplayName = "Unlit Below"))
+	float LightUnlitLo = 0.010f;
+
+	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "0.001", ClampMax = "4.0", DisplayName = "Lit Above"))
+	float LightUnlitHi = 0.060f;
+
+	/**
+	 * Chroma compensation for the DECODE path (1.1.12).
+	 *
+	 * The LUT path has had Chroma Compensation since 1.0.7; the decode path that actually
+	 * renders here never had one, so nothing was giving colour back where the decode's own
+	 * shoulder compressed luminance. That reads as haze: an image whose chroma is left
+	 * below what its lightness implies looks washed out even when its lightness matches.
+	 *
+	 * Applied after the low-frequency trim, so it cannot be measured and cancelled by it,
+	 * and scaled by the display headroom, so it vanishes at the peak.
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "0.0", ClampMax = "1.0", DisplayName = "Decode Chroma Compensation"))
+	float DecodeChromaCompensation = 0.20f;
 
 	/** Enable the on-screen debug view (curve plot in the corner). */
 	UPROPERTY(config, EditAnywhere, Category = "Debug", meta = (DisplayName = "Show Debug Overlay"))

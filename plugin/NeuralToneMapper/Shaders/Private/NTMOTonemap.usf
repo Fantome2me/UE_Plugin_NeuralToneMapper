@@ -130,6 +130,24 @@ float NTMOMatchHighlightBias;
 float NTMOMatchBiasStart;
 float NTMOMatchBiasEnd;
 
+// ---- Illumination map (1.1.12) -------------------------------------------
+// 1/8-res, built by NTMOLightMap.usf from GBufferC / SceneColor before post processing.
+// r = 1 where almost no light arrives for the material's own reflectance, i.e. a real
+// shadow rather than a dark material. This is what decides where the decoder's shadow
+// response is preserved, replacing the "is the reference dark" test that could not tell
+// the two apart.
+Texture2D<float4> NTMOLightMap;
+SamplerState NTMOLightMapSampler;
+int NTMOLightMapEnabled;
+/** Reference-luminance ramp used by the fallback (no illumination map) and by the 'dark'
+ *  half of the gate. Below DarkLo a cell counts as fully dark, above DarkHi not at all. */
+float NTMOMatchGuardDarkLo;
+float NTMOMatchGuardDarkHi;
+/** 1 = show Unlit, 2 = show log2(E). Diagnostics only; the image is otherwise replaced. */
+int NTMODebugLightMap;
+/** Chroma compensation applied to the decode path (see NTMO_DecodeChromaCompensate). */
+float NTMOChromaAmount;
+
 // INPUT SIGNATURE MUST MATCH ScreenPass.usf
 // -----------------------------------------
 // Unreal's fullscreen VS (ScreenPass.usf:12) declares
@@ -213,14 +231,27 @@ void MainPS(
 			if (NTMORatioLowEnabled != 0)
 			{
 				const float4 RatioLow = NTMORatioLow.SampleLevel(NTMORatioLowSampler, TextureUV, 0);
-				// Fade out only where the reference itself is essentially black: there the
-				// ratio is the quotient of two tiny numbers and forcing it to 1 would invent
-				// a value. The first version of this guard faded from 0.0015 to 0.02, which
-				// covered most of a dark interior and left the decoder's own shadow lift
-				// fully in place -- measured as a grey veil over the whole frame (the plugin
-				// put 1% of its darkest pixels below 1/255 where Unreal puts 100%). The
-				// range is now an order of magnitude lower, so it only protects true black.
-				const float Guard = smoothstep(0.00015f, 0.0015f, RatioLow.a);
+				// ---- Where the decoder's own shadow response is welcome ----------
+				// `Guard` is the fraction of the trim actually applied. 1 puts the decoder's
+				// low-frequency level back on the reference; 0 leaves the decoder alone,
+				// which is what preserves its toe -- the stage that gives a real shadow a
+				// hue instead of clipping it.
+				//
+				// Through 1.1.11 this decision came from RatioLow.a alone, i.e. "how dark is
+				// the reference here", and that test cannot tell a shadow from a dark
+				// material: protecting both is a grey veil over every dark albedo, protecting
+				// neither is dead black in genuine shadow. The illumination map decides it
+				// with radiance over albedo instead, so only cells that are BOTH dark in the
+				// reference AND receive almost no light are protected.
+				const float Unlit = (NTMOLightMapEnabled != 0)
+					? NTMOLightMap.SampleLevel(NTMOLightMapSampler, TextureUV, 0).r
+					: 0.0f;
+				const float Dark = 1.0f - smoothstep(NTMOMatchGuardDarkLo, NTMOMatchGuardDarkHi, RatioLow.a);
+				// No illumination map (forward shading, no GBuffer) falls back to the old
+				// luminance-only ramp, so the pass degrades instead of breaking.
+				const float Guard = (NTMOLightMapEnabled != 0)
+					? (1.0f - Unlit * Dark)
+					: smoothstep(NTMOMatchGuardDarkLo, NTMOMatchGuardDarkHi, RatioLow.a);
 				// Tone-dependent window: shadows get the plain window, highlights get the
 				// window plus the bias. The two knots are a broad "dark / not dark" split,
 				// not a black point -- anything above 0.06 reference luminance is "bright"
@@ -235,6 +266,10 @@ void MainPS(
 					-3.0f, 1.5f) * Guard;
 				Decoded *= exp2(Trim);
 			}
+			// Chroma compensation, deliberately outside the ratio the trim measures: the trim
+			// pulls the decode onto the reference's colour, so a boost inside the decode would
+			// be measured by NTMORatio.usf and simply cancelled back out.
+			Decoded = NTMO_DecodeChromaCompensate(Decoded, NTMOChromaAmount, NTMOOutputPeakLinear);
 			Mapped=lerp(Mapped,Decoded,LLFMix);
 		}else{
 		float stops=reconstruction.a;
@@ -242,6 +277,18 @@ void MainPS(
 		float guard=smoothstep(.001,.015,peakFraction)*(1-smoothstep(.45,.85,peakFraction));
 		Mapped*=exp2(clamp(stops,-.18,.18)*guard*LLFMix);
 		}
+	}
+
+	// Diagnostic: render the illumination map instead of the image. 1 = Unlit (the gate the
+	// tonal match actually uses), 2 = log2(E) remapped so the mapping's zero crossing is
+	// visible. Both are captured through the normal screenshot path, which is the only way
+	// to calibrate the two thresholds against a real scene.
+	if (NTMODebugLightMap != 0)
+	{
+		const float4 Cell = NTMOLightMap.SampleLevel(NTMOLightMapSampler, TextureUV, 0);
+		const float3 Debug = (NTMODebugLightMap == 1) ? Cell.rrr : Cell.ggg;
+		OutColor = float4(NTMO_EncodeOutput(Debug, NTMOOutputDevice, NTMOGamma), 1.0f);
+		return;
 	}
 
 	// Output transfer function, applied last so the correction above stayed linear.

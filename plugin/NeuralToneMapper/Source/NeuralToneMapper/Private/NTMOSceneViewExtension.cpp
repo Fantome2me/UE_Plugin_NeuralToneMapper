@@ -7,6 +7,10 @@
 #include "NTMOSettings.h"
 
 #include "PostProcess/PostProcessMaterialInputs.h"
+// The pre-post-process hook hands the scene texture uniform buffer over in its own inputs
+// struct, and that struct only exists in the Renderer module's Internal include path (see
+// the note in NeuralToneMapper.Build.cs). Only the uniform buffer is used from it.
+#include "PostProcess/PostProcessInputs.h"
 #include "RenderGraphBuilder.h"
 #include "SceneView.h"
 #include "ScreenPass.h"
@@ -87,6 +91,38 @@ void FNTMOSceneViewExtension::SubscribeToPostProcessingPass(
 
 	InOutPassCallbacks.Add(FAfterPassCallbackDelegate::CreateRaw(
 		this, &FNTMOSceneViewExtension::PostProcessPassReplacingTonemapper_RenderThread));
+}
+
+void FNTMOSceneViewExtension::PrePostProcessPass_RenderThread(
+	FRDGBuilder& GraphBuilder,
+	const FSceneView& InView,
+	const FPostProcessingInputs& Inputs)
+{
+	check(IsInRenderingThread());
+
+	{
+		// One-shot: proves the hook is dispatched at all. Without it, "hook never called"
+		// and "hook called then bailed" are indistinguishable from the inside.
+		static bool bLoggedHook = false;
+		if (!bLoggedHook)
+		{
+			bLoggedHook = true;
+			UE_LOG(LogTemp, Log, TEXT("[NTMO] PrePostProcessPass reached"));
+		}
+	}
+
+	// The plugin only replaces the tonemapper; if it is off, nothing here is needed and
+	// Unreal's own path must be left exactly as it is.
+	if (!Renderer.IsValid() || !FNeuralToneMapperModule::IsEnabled())
+	{
+		return;
+	}
+
+	// Everything downstream (the LUT bake, the tonal match, the decoder) is fed from the
+	// two textures inside this uniform buffer: GBufferC for albedo and scene colour for
+	// the lit result. Reading them here, before any post processing pass has touched
+	// either, is what makes "how much light arrives" measurable at all.
+	Renderer->AddSceneLightMap(GraphBuilder, InView, Inputs.SceneTextures);
 }
 
 FScreenPassTexture FNTMOSceneViewExtension::PostProcessPassReplacingTonemapper_RenderThread(

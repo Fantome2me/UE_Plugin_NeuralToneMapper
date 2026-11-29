@@ -1,0 +1,140 @@
+// Copyright (c) 2026. All Rights Reserved.
+//
+// Illumination map (NTM 1.1.12).
+//
+// WHY THIS EXISTS
+// ---------------
+// The tonal match has to decide, per region, whether the decoder's shadow floor is
+// welcome or not. The first three attempts judged that by the reference's own luminance
+// -- "is this pixel dark" -- and that test cannot separate the two cases that matter:
+//
+//   a) a surface in shadow. Almost no light reaches it, and the model's contribution is
+//      to keep its structure and give the black a hue instead of clipping it.
+//
+//   b) a genuinely dark material in plain light -- a wooden beam, a black chair, tar.
+//      Unreal renders it dark on purpose; lifting it is what produced the grey veil.
+//
+// Both read as "dark pixel". What separates them is not the pixel, it is the light:
+// radiance divided by the material's own reflectance. Both of those exist before post
+// processing -- GBufferC carries albedo, scene colour carries the lit result -- so this
+// pass performs that division on an 1/8-resolution grid and hands the result to the
+// tonemapper. That is the whole idea: judge illumination, not luminance.
+//
+// OUTPUT (1/8 of the view rect; the tonemapper samples it with normalised UV)
+//   r = Unlit   1 where almost no light arrives for the material's reflectance
+//   g = log2(E) remapped to 0..1, diagnostics (r.NTMO.DebugLightMap 2)
+//   b = albedo luminance of the cell
+//   a = lit luminance of the cell
+//
+// E IS EXPOSURE NORMALISED
+// ------------------------
+// `Lit` is multiplied by the same (OneOverPreExposure * GlobalExposure) the tonemapper
+// applies, so E is expressed in the space where one screen unit is one screen unit. A
+// threshold on E therefore means "a surface whose reflected light would read as X on
+// this screen", and it does not have to be retuned when a project changes its lighting
+// or its exposure -- which a threshold on raw scene radiance would.
+//
+// COST: one dispatch at 1/64 of the pixel count, 8 point taps. It is dispatched from the
+// view extension's PrePostProcessPass_RenderThread hook, once per view per frame.
+
+#include "NTMOCommon.ush"
+
+// Scene textures: GBufferC is albedo, SceneColorTexture is the lit result. Bound as the
+// whole FSceneTextureUniformParameters uniform buffer that the post processing inputs
+// already contain, so neither texture costs an extra RDG copy.
+//   SceneTexturesStruct.GBufferCTexture
+//   SceneTexturesStruct.SceneColorTexture
+//   SceneTexturesStruct.PointClampSampler
+// (the declaration itself is generated from the C++ parameter struct)
+
+// Only for View.OneOverPreExposure, exactly like NTMORatio.usf.
+// (declared with SHADER_PARAMETER_STRUCT_REF on the C++ side)
+
+StructuredBuffer<float4> NTMOEyeAdaptationBuffer;
+int NTMOApplyExposure;
+
+// View rect in PIXELS: xy = minimum, zw = size. Scene textures are addressed in their own
+// pixel space, so the rect has to be converted per texture -- they are not required to be
+// the same resolution (screen percentage).
+float4 NTMOSceneRect;
+
+/** Reflectance floor, so a black material does not divide by ~0 and report infinite light. */
+float NTMOAlbedoFloor;
+/** E below this reads as "no light arrives", above it as "lit". */
+float NTMOUnlitLo;
+float NTMOUnlitHi;
+/** 1 when GBufferC is actually present (deferred path); 0 makes the whole map neutral. */
+int NTMOHasGBuffer;
+
+RWTexture2D<float4> RWNTMOLightMap;
+
+#define NTMO_LIGHTMAP_GROUP 8
+
+[numthreads(NTMO_LIGHTMAP_GROUP, NTMO_LIGHTMAP_GROUP, 1)]
+void MainCS_LightMap(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	uint W, H;
+	RWNTMOLightMap.GetDimensions(W, H);
+	if (DispatchThreadId.x >= W || DispatchThreadId.y >= H)
+	{
+		return;
+	}
+
+	const float2 UV = (float2(DispatchThreadId.xy) + 0.5f) * float2(1.0f / W, 1.0f / H);
+
+	// Same 2x2-of-4x4 layout as NTMORatio.usf: one specular texel must not decide the
+	// illumination of a whole 8x8 cell. Offsets are in pixels, so they are divided by each
+	// texture's own size below.
+	static const float2 kQuadOffsets[4] = {
+		float2(-2.0f, -2.0f), float2(2.0f, -2.0f), float2(-2.0f, 2.0f), float2(2.0f, 2.0f) };
+
+	const float2 PixelPos = NTMOSceneRect.xy + UV * NTMOSceneRect.zw;
+
+	uint AlbedoW = 0, AlbedoH = 0;
+	SceneTexturesStruct.GBufferCTexture.GetDimensions(AlbedoW, AlbedoH);
+	uint ColorW = 0, ColorH = 0;
+	SceneTexturesStruct.SceneColorTexture.GetDimensions(ColorW, ColorH);
+
+	// GetDimensions on an unbound textures returns 0; force a legal divisor either way.
+	const float2 AlbedoSize = max(float2(AlbedoW, AlbedoH), float2(1.0f, 1.0f));
+	const float2 ColorSize = max(float2(ColorW, ColorH), float2(1.0f, 1.0f));
+
+	float3 Albedo = 0.0f;
+	float3 Lit = 0.0f;
+	[unroll] for (int i = 0; i < 4; ++i)
+	{
+		const float2 P = PixelPos + kQuadOffsets[i];
+		Albedo += SceneTexturesStruct.GBufferCTexture.SampleLevel(
+			SceneTexturesStruct.PointClampSampler, P / AlbedoSize, 0).rgb;
+		Lit += SceneTexturesStruct.SceneColorTexture.SampleLevel(
+			SceneTexturesStruct.PointClampSampler, P / ColorSize, 0).rgb;
+	}
+	Albedo *= 0.25f;
+	Lit *= 0.25f;
+
+	float Exposure = 1.0f;
+	if (NTMOApplyExposure != 0)
+	{
+		Exposure = View.OneOverPreExposure * NTMOEyeAdaptationBuffer[0].x;
+	}
+
+	const float3 LumaWeights = float3(0.2126f, 0.7152f, 0.0722f);
+	const float AlbedoY = dot(max(Albedo, 0.0f), LumaWeights);
+	const float LitY = dot(max(Lit, 0.0f) * Exposure, LumaWeights);
+
+	// Radiance over reflectance. A perfectly white surface under light that reads as
+	// middle grey on screen gives E ~= 0.18; a surface in shadow gives a small fraction
+	// of that whatever its albedo.
+	const float E = LitY / max(AlbedoY, max(NTMOAlbedoFloor, 1.0e-5f));
+
+	float Unlit = 1.0f - smoothstep(NTMOUnlitLo, NTMOUnlitHi, E);
+	// A cell with (almost) no albedo is either the sky or a view with no deferred GBuffer;
+	// in both cases there is no material whose darkness could be interpreted, so the map
+	// reports "not a shadow" and the tonemapper falls back to its luminance-only test.
+	Unlit *= (NTMOHasGBuffer != 0) ? step(1.0e-4f, AlbedoY) : 0.0f;
+
+	const float LogE = clamp(log2(max(E, 1.0e-5f)), -8.0f, 4.0f);
+	const float DebugE = (LogE + 8.0f) * (1.0f / 12.0f);
+
+	RWNTMOLightMap[DispatchThreadId.xy] = float4(Unlit, DebugE, AlbedoY, LitY);
+}
