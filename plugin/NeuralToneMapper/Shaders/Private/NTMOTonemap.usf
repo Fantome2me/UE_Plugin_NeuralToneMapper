@@ -108,6 +108,8 @@ int NTMOLocalExposureEnabled;
 int NTMOLocalExposureSelfCentred;
 /** 2^LocalExposureMiddleGreyBias: the PP setting term the engine folds into its pivot. */
 float NTMOLocalExposureMGCompensation;
+/** 1.1.69: signed strength on the contrast scale; negative flips the stage's direction. */
+float NTMOLocalExposureStrength;
 float NTMOLocalExposureHighlightScale;
 float NTMOLocalExposureShadowScale;
 float NTMOLocalExposureMiddleGrey;
@@ -368,8 +370,22 @@ void MainPS(
 		}
 
 		float BaseCentered = Base - Pivot;
-		const float ContrastScale = BaseCentered > 0.0f
+		float SelectedScale = BaseCentered > 0.0f
 			? NTMOLocalExposureHighlightScale : NTMOLocalExposureShadowScale;
+		// 1.1.69: signed strength on the CONTRAST SCALE, not on the gain.
+		//
+		// The gain is 2^(-(1 - ContrastScale) * BaseCentered), so a scale below 1 leaves the
+		// low-frequency base alone in sign and a scale above 1 INVERTS which way the stage
+		// pushes. That matters because the approximation and the engine disagree in direction
+		// on this project: on the shrine the engine's own local exposure is worth +0.4..+0.5
+		// stops (five plugin-off captures at 0.1288-0.1316 with the stage on, three at
+		// 0.0764-0.0938 with it neutralised), while turning the plugin's approximation on moves
+		// the same map from 0.0948-0.1004 DOWN to 0.0853-0.0898.
+		//
+		// Strength 1 is the engine's own semantics (scale taken as given); a negative strength
+		// flips which way the operator pushes without touching its magnitude, which is the
+		// cheapest way to find out whether the discrepancy is a sign error or a magnitude error.
+		const float ContrastScale = 1.0f + NTMOLocalExposureStrength * (SelectedScale - 1.0f);
 		// Detail is carried through untouched, so the low-frequency part is all that moves.
 		// With DetailStrength = 1 the whole expression collapses to a pull of the base layer
 		// toward the middle grey -- no detail loss, no halo amplification of the detail term.

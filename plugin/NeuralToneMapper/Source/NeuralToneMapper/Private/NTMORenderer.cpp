@@ -188,6 +188,15 @@ static TAutoConsoleVariable<int32> CVarNTMOLocalExposure(
 	TEXT("and small. It is the shrine side that cannot be trusted yet.\n")
 	TEXT("1 enables it for A/B."),
 	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOLocalExposureStrength(
+	TEXT("r.NTMO.LocalExposureStrength"),
+	1.0f,
+	TEXT("Signed strength on the local exposure's contrast scale. 1 = the engine's own\n")
+	TEXT("semantics. Negative flips which way the stage pushes without changing how hard it\n")
+	TEXT("pushes, which distinguishes a sign error from a magnitude error.\n")
+	TEXT("Measured on the shrine: the engine's stage is worth +0.4..+0.5 stops there, while the\n")
+	TEXT("plugin's approximation moves the same map the other way (0.0948..0.1004 -> 0.0853..0.0898)."),
+	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<int32> CVarNTMOLocalExposureSelfCentred(
 	TEXT("r.NTMO.LocalExposureSelfCentred"),
 	1,
@@ -722,6 +731,7 @@ public:
 		SHADER_PARAMETER(int32, NTMOLocalExposureEnabled)
 		SHADER_PARAMETER(int32, NTMOLocalExposureSelfCentred)
 		SHADER_PARAMETER(float, NTMOLocalExposureMGCompensation)
+		SHADER_PARAMETER(float, NTMOLocalExposureStrength)
 		SHADER_PARAMETER(float, NTMOLocalExposureHighlightScale)
 		SHADER_PARAMETER(float, NTMOLocalExposureShadowScale)
 		SHADER_PARAMETER(float, NTMOLocalExposureMiddleGrey)
@@ -2551,9 +2561,11 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			PassParameters->NTMOLocalExposureEnabled = bLE ? 1 : 0;
 			PassParameters->NTMOLocalExposureSelfCentred =
 				FMath::Clamp(CVarNTMOLocalExposureSelfCentred.GetValueOnRenderThread(), 0, 2);
-			// PostProcessLocalExposure.cpp:199 â€” the engine folds this into its pivot. The
+			// PostProcessLocalExposure.cpp:199 â€?the engine folds this into its pivot. The
 			// division by the exposure-compensation terms at :204 is left out; it is 1 unless
 			// an exposure-compensation curve is in use, which this project does not set.
+			PassParameters->NTMOLocalExposureStrength = FMath::Clamp(
+				CVarNTMOLocalExposureStrength.GetValueOnRenderThread(), -3.0f, 3.0f);
 			PassParameters->NTMOLocalExposureMGCompensation = FMath::Pow(2.0f, FMath::Clamp(
 				View.FinalPostProcessSettings.LocalExposureMiddleGreyBias, -8.0f, 8.0f));
 			PassParameters->NTMOLocalExposureBase = bLE
