@@ -121,12 +121,16 @@ static TAutoConsoleVariable<float> CVarNTMOGamma(
 // measured the screen as 0.85 (see CHANGELOG 1.1.24). -1 keeps the engine's formula.
 static TAutoConsoleVariable<float> CVarNTMOCurvePower(
 	TEXT("r.NTMO.CurvePower"),
-	0.85f,
+	0.90f,
 	TEXT("Exponent applied to the tone curve's output, before the display transfer.\n")
-	TEXT("0.85 is measured: on a known step pattern with the exposure pinned it reproduces\n")
-	TEXT("Unreal's own display value to 0.00 stops at the low end, where the uncorrected\n")
-	TEXT("curve is up to 2.0 stops dark. -1 uses the engine's own formula (2.2/DisplayGamma,\n")
-	TEXT("which is 1.0 on a 2.2 display -- the step the source alone says does nothing)."),
+	TEXT("0.85 was calibrated on the known step pattern and reproduces Unreal's display value\n")
+	TEXT("there to 0.00 stops. 1.1.54 moved it to 0.90 after sweeping it on BOTH real maps:\n")
+	TEXT("the shrine's dark band goes +0.40 -> -0.02 stops and its RMS 0.445 -> 0.439, while\n")
+	TEXT("Main_Level's whole frame goes +0.558 -> +0.363 and its RMS 0.954 -> 0.688. Every\n")
+	TEXT("headline metric on both maps improves except the shrine's whole frame, which moves\n")
+	TEXT("0.04 stops darker. The pattern is the only place 0.85 was exact, and 0.90 costs it\n")
+	TEXT("about 0.1 stops in the toe -- a smaller error than either real map had.\n")
+	TEXT("-1 uses the engine's own formula (2.2/DisplayGamma)."),
 	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOCurvePowerFadeLo(
 	TEXT("r.NTMO.CurvePowerFadeLo"),
