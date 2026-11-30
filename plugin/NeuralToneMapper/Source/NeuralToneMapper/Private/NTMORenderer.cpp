@@ -175,6 +175,14 @@ static TAutoConsoleVariable<int32> CVarNTMOLocalExposureRadius(
 	4,
 	TEXT("Base-layer blur radius in 1/8-resolution cells (4 == 32 full-resolution pixels)."),
 	ECVF_RenderThreadSafe);
+// Local exposure pivots on a middle grey; this offsets it, which is the one free constant in
+// the approximation (the bilateral-grid base and a box-blur base differ by a constant on
+// any given content, and that constant is what the measured delta exposes).
+static TAutoConsoleVariable<float> CVarNTMOLocalExposureMGOffset(
+	TEXT("r.NTMO.LocalExposureMGOffset"),
+	0.0f,
+	TEXT("Stops added to the local exposure middle grey."),
+	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOExposureScale(
 	TEXT("r.NTMO.ExposureScale"),
 	1.0f,
@@ -2368,7 +2376,8 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			PassParameters->NTMOLocalExposureShadowScale =
 				FMath::Clamp(View.FinalPostProcessSettings.LocalExposureShadowContrastScale, 0.0f, 2.0f);
 			PassParameters->NTMOLocalExposureMiddleGrey =
-				FMath::Log2(0.18f * FMath::Pow(2.0f, View.FinalPostProcessSettings.AutoExposureBias));
+				FMath::Log2(0.18f * FMath::Pow(2.0f, View.FinalPostProcessSettings.AutoExposureBias))
+				+ CVarNTMOLocalExposureMGOffset.GetValueOnRenderThread();
 		}
 		PassParameters->NTMOSceneColor = SceneColor.Texture;
 		PassParameters->NTMOSceneColorSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
@@ -2615,6 +2624,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 
 	return FScreenPassTexture(Output);
 }
+
 
 
 
