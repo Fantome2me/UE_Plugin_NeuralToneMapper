@@ -1,4 +1,4 @@
-// Copyright (c) 2026. All Rights Reserved.
+﻿// Copyright (c) 2026. All Rights Reserved.
 //
 // Final tone mapping pass. Replaces PostProcessTonemap.usf while the plugin is
 // enabled: UE's own tonemapping pass and combined LUT bake are skipped entirely
@@ -92,6 +92,8 @@ float3 NTMOSceneColorTint;
 int NTMOApplyExposure;
 /** Diagnostic: multiplies the exposure this pass applies (r.NTMO.ExposureScale). */
 float NTMOExposureScale = 1.0f;
+/** Diagnostic: constant subtracted from the finished display value (r.NTMO.OutputOffset). */
+float NTMOOutputOffset = 0.0f;
 /** Local exposure: the base layer, the two contrast scales and the middle grey it pivots on. */
 Texture2D<float> NTMOLocalExposureBase;
 SamplerState NTMOLocalExposureBaseSampler;
@@ -598,7 +600,12 @@ void MainPS(
 	}
 
 	// Output transfer function, applied last so the correction above stayed linear.
-	float3 Encoded = NTMO_EncodeOutput(Mapped, NTMOOutputDevice, NTMOGamma);
+	// NTMOOutputOffset is a diagnostic: the residual against Unreal has the shape of an
+	// additive term (a 1.07 stop lift in the 0.001 band and almost nothing at 0.2), which a
+	// multiplicative difference cannot produce. Subtracting a constant here tests that claim:
+	// if it is additive in the output, every luminance band crosses zero at the same value.
+	float3 MappedForOutput = max(Mapped - NTMOOutputOffset, 0.0f);
+	float3 Encoded = NTMO_EncodeOutput(MappedForOutput, NTMOOutputDevice, NTMOGamma);
 
 	if (NTMOOutputDevice != NTMO_OUTPUT_PQ && NTMOOutputDevice != NTMO_OUTPUT_SCRGB)
 	{
@@ -607,6 +614,7 @@ void MainPS(
 
 	OutColor = float4(Encoded, 1.0f);
 }
+
 
 
 

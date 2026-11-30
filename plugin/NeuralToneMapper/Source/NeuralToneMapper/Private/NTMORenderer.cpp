@@ -191,6 +191,12 @@ static TAutoConsoleVariable<float> CVarNTMOSceneTintScale(
 	1.0f,
 	TEXT("Multiplies NTMOSceneColorTint. Diagnostic only."),
 	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOOutputOffset(
+	TEXT("r.NTMO.OutputOffset"),
+	0.0f,
+	TEXT("Constant subtracted from the finished display value. Diagnostic: the residual\n")
+	TEXT("against Unreal looks additive, and this is what proves or disproves it."),
+	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOExposureScale(
 	TEXT("r.NTMO.ExposureScale"),
 	1.0f,
@@ -626,6 +632,7 @@ public:
 		SHADER_PARAMETER(FVector3f, NTMOSceneColorTint)
 		SHADER_PARAMETER(int32, NTMOApplyExposure)
 		SHADER_PARAMETER(float, NTMOExposureScale)
+		SHADER_PARAMETER(float, NTMOOutputOffset)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, NTMOLocalExposureBase)
 		SHADER_PARAMETER_SAMPLER(SamplerState, NTMOLocalExposureBaseSampler)
 		SHADER_PARAMETER(int32, NTMOLocalExposureEnabled)
@@ -2384,6 +2391,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		}
 		PassParameters->NTMOApplyExposure = 1;
 		PassParameters->NTMOExposureScale = FMath::Clamp(CVarNTMOExposureScale.GetValueOnRenderThread(), 0.01f, 100.0f);
+		PassParameters->NTMOOutputOffset = FMath::Clamp(CVarNTMOOutputOffset.GetValueOnRenderThread(), 0.0f, 0.5f);
 		// Unreal's local exposure. The engine's enable test is "any contrast scale differs
 		// from 1", which this project satisfies in DefaultEngine.ini, so leaving this out is
 		// a real level error on every map in it -- measured at +0.41 stops on Main_Level.
@@ -2648,6 +2656,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 
 	return FScreenPassTexture(Output);
 }
+
 
 
 
