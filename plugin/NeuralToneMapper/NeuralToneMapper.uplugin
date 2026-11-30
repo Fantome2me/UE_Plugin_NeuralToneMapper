@@ -1,7 +1,7 @@
 ﻿{
 	"FileVersion": 3,
-	"Version": 169,
-	"VersionName": "1.1.59",
+	"Version": 170,
+	"VersionName": "1.1.60",
 	"FriendlyName": "Neural Tone Mapper (AI 绁炵粡缃戠粶鑹茶皟鏄犲皠)",
 	"Description": "Replaces Unreal Engine's built-in tone mapping with a LUT-backed tone mapper. A compact NNE neural network predicts the global tone curve from display context and local Laplacian parameters from scene statistics. Supports SDR, Rec.709, PQ (ST.2084) and scRGB output. Toggled from the editor's Build menu or with r.NTMO.Enable.",
 	"Category": "Rendering",

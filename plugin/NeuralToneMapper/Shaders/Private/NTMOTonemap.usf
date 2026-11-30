@@ -400,6 +400,9 @@ void MainPS(
 					-NTMOLumMatchMaxStops, NTMOLumMatchMaxStops);
 				DbgLumStops = MatchStops * MatchFade * NTMOLumMatchStrength;
 				Decoded *= exp2(DbgLumStops);
+				// Hoisted for the diagnostics: view 6 renders log2(decode/reference) in stops
+				// and needs the reference sample this stage already took.
+				DbgRef = max(MatchRef, 1.0e-8f);
 			}
 			// ---- Pull the LOW-FREQUENCY response back onto the project's ----
 			// Per channel, so it corrects level, hue and saturation together. Where the
@@ -556,9 +559,10 @@ void MainPS(
 				/ dot(DbgRef, float3(0.2126f, 0.7152f, 0.0722f)))).xxx;
 		}
 		if (NTMODebugView == 7) { Show = DbgGates.xyz; }
-		// 19 = the luminance match's own gain, in stops, +-2. This is the number the level
-		// correction acts on and the one to look at when a frame comes out flat or dark.
-		if (NTMODebugView == 19) { Show = NTMO_DbgStops(DbgLumStops).xxx; }
+		// 21 = the luminance match's own gain, in stops, +-2. (19 was already taken by the
+		// finished picture's luminance, so this had to move.) This is the number the level
+		// correction acts on, and the one to read when a frame comes out flat or dark.
+		if (NTMODebugView == 21) { Show = NTMO_DbgStops(DbgLumStops).xxx; }
 		if (NTMODebugView == 8) { Show = NTMO_DbgStops(DbgGates.w).xxx; }
 		// 9 = the exposure this pass applies, 10 = View.OneOverPreExposure alone.
 		// Both over +/-8 stops: 0.5 means 1.0, 1.0 means 16, 0.0 means 1/16.

@@ -197,6 +197,15 @@ static TAutoConsoleVariable<float> CVarNTMOSceneTintScale(
 	1.0f,
 	TEXT("Multiplies NTMOSceneColorTint. Diagnostic only."),
 	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<int32> CVarNTMORefCurvePower(
+	TEXT("r.NTMO.RefCurvePower"),
+	0,
+	TEXT("Apply the plugin's post-curve power to the REFERENCE LUT as well.\n")
+	TEXT("0 (default, 1.1.59): no -- the reference is the engine's own FilmToneMap() and the\n")
+	TEXT("engine's power step is exactly 1.0 on a 2.2 display, so the plugin's toe calibration\n")
+	TEXT("does not belong there. Applying it made the reference up to +0.76 stops too bright.\n")
+	TEXT("1: the pre-1.1.59 behaviour, for A/B only."),
+	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<int32> CVarNTMOLumMatch(
 	TEXT("r.NTMO.LumMatch"),
 	-1,
@@ -1491,6 +1500,10 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		const bool bHadBuffer = GetEyeAdaptationBuffer(GraphBuilder, View) != nullptr;
 		if (++ExposureLogCounter == 45 || (ExposureLogCounter % 600) == 0)
 		{
+			// 1.1.59 note: FSceneView has no OneOverPreExposure -- it only exists as a view
+			// uniform-buffer member (SceneRendering.cpp:1958), so the product the pixel shader
+			// uses cannot be logged from here. It is read back from the GPU instead when the
+			// question matters: r.NTMO.DebugView 10 renders View.OneOverPreExposure.
 			UE_LOG(LogTemp, Warning,
 				TEXT("[NTMO] EXPOSUREIN bufferValid=%d LastExp=%.5f | an invalid buffer makes this pass multiply by 1.0"),
 				bHadBuffer ? 1 : 0, (float)View.GetLastEyeAdaptationExposure());
@@ -1774,6 +1787,20 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			PassParameters->NTMOCurvePowerFadeLo = FMath::Max(CVarNTMOCurvePowerFadeLo.GetValueOnRenderThread(), 0.0f);
 			PassParameters->NTMOCurvePowerFadeHi = FMath::Max(CVarNTMOCurvePowerFadeHi.GetValueOnRenderThread(),
 				PassParameters->NTMOCurvePowerFadeLo + 1.0e-4f);
+			// ---- NOT ON THE REFERENCE (1.1.59) -------------------------------
+			// The reference LUT is baked with `NTMOExactReference` on, i.e. with the engine's
+			// own FilmToneMap(). The engine does apply a post-curve power step, but it is
+			// pow(x, 2.2 / DisplayGamma), which is EXACTLY 1.0 on a 2.2 display -- the 0.90
+			// (this project) is pure plugin calibration for the toe. Applying it to the
+			// reference as well made the reference up to +0.76 stops brighter than the engine
+			// in the toe, and the luminance match, whose job is to land the decode on the
+			// reference, then inherited that error verbatim: measured as +0.70..+0.80 stops
+			// from reference luminance 2^-8 to 2^-5, tapering to 0 at 2^-2 -- the fade window
+			// of NTMO_ApplyCurvePower, to the band.
+			if (bReference != 0 && CVarNTMORefCurvePower.GetValueOnRenderThread() == 0)
+			{
+				PassParameters->NTMOCurvePower = 1.0f;
+			}
 		}
 		PassParameters->RWOutputLUT = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(OutLut));
 
