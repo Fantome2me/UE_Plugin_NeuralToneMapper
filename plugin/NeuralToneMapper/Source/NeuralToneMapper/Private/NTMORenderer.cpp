@@ -183,6 +183,14 @@ static TAutoConsoleVariable<float> CVarNTMOLocalExposureMGOffset(
 	0.0f,
 	TEXT("Stops added to the local exposure middle grey."),
 	ECVF_RenderThreadSafe);
+// Scales the scene colour tint the pass applies. Diagnostic: it measures whether the whole
+// remaining difference is a constant factor on the scene, which would put it in the value the
+// engine feeds the tonemapper rather than in the tonemapper's arithmetic.
+static TAutoConsoleVariable<float> CVarNTMOSceneTintScale(
+	TEXT("r.NTMO.SceneTintScale"),
+	1.0f,
+	TEXT("Multiplies NTMOSceneColorTint. Diagnostic only."),
+	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOExposureScale(
 	TEXT("r.NTMO.ExposureScale"),
 	1.0f,
@@ -2356,7 +2364,8 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		PassParameters->NTMOEyeAdaptationBuffer = GraphBuilder.CreateSRV(EyeAdaptationBuffer);
 		{
 			const FLinearColor& Tint = View.FinalPostProcessSettings.SceneColorTint;
-			PassParameters->NTMOSceneColorTint = FVector3f(Tint.R, Tint.G, Tint.B);
+			const float TintScale = FMath::Clamp(CVarNTMOSceneTintScale.GetValueOnRenderThread(), 0.01f, 100.0f);
+		PassParameters->NTMOSceneColorTint = FVector3f(Tint.R, Tint.G, Tint.B) * TintScale;
 		}
 		PassParameters->NTMOApplyExposure = 1;
 		PassParameters->NTMOExposureScale = FMath::Clamp(CVarNTMOExposureScale.GetValueOnRenderThread(), 0.01f, 100.0f);
@@ -2624,6 +2633,8 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 
 	return FScreenPassTexture(Output);
 }
+
+
 
 
 
