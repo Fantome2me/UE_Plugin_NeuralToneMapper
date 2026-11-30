@@ -176,6 +176,15 @@ static TAutoConsoleVariable<int32> CVarNTMOLocalExposure(
 	TEXT("tone curve). 0 until the box-blur approximation measures better than doing nothing;\n")
 	TEXT("1 enables it."),
 	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<int32> CVarNTMOLocalExposureSelfCentred(
+	TEXT("r.NTMO.LocalExposureSelfCentred"),
+	1,
+	TEXT("1: the local exposure pivots on the base layer's own frame mean, so its mean gain is\n")
+	TEXT("1.0 by construction and it can only redistribute level (default).\n")
+	TEXT("0: pivot on the fixed middle grey, which gives a dark scene a uniform lift on top of\n")
+	TEXT("the redistribution -- measured at +0.53 stops on Main_Level and -0.34 on the shrine,\n")
+	TEXT("i.e. the difference between the two maps' verdicts on this stage."),
+	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<int32> CVarNTMOLocalExposureRadius(
 	TEXT("r.NTMO.LocalExposureRadius"),
 	4,
@@ -222,6 +231,15 @@ static TAutoConsoleVariable<float> CVarNTMOLumMatchMaxStops(
 	TEXT("r.NTMO.LumMatchMaxStops"),
 	-1.0f,
 	TEXT("Clamp on the luminance match in either direction, in stops. -1 follows settings (3)."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOLumMatchChroma(
+	TEXT("r.NTMO.LumMatchChroma"),
+	-1.0f,
+	TEXT("How much of the reference's CHROMATICITY the luminance match transfers (1.1.61).\n")
+	TEXT("The level match is a scalar, so it cannot move hue; this stage moves hue and nothing\n")
+	TEXT("else (RefTinted carries the reference's chromaticity at the decoded luminance, so the\n")
+	TEXT("pixel's luminance is unchanged by construction).\n")
+	TEXT("-1 follows settings (default 1), 0 leaves the decoder's colour alone, 1 takes it all."),
 	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<int32> CVarNTMOTrimChroma(
 	TEXT("r.NTMO.TrimChroma"),
@@ -690,6 +708,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, NTMOLocalExposureBase)
 		SHADER_PARAMETER_SAMPLER(SamplerState, NTMOLocalExposureBaseSampler)
 		SHADER_PARAMETER(int32, NTMOLocalExposureEnabled)
+		SHADER_PARAMETER(int32, NTMOLocalExposureSelfCentred)
 		SHADER_PARAMETER(float, NTMOLocalExposureHighlightScale)
 		SHADER_PARAMETER(float, NTMOLocalExposureShadowScale)
 		SHADER_PARAMETER(float, NTMOLocalExposureMiddleGrey)
@@ -735,6 +754,7 @@ public:
 	SHADER_PARAMETER(float, NTMOLumMatchDarkLo)
 	SHADER_PARAMETER(float, NTMOLumMatchDarkHi)
 	SHADER_PARAMETER(float, NTMOLumMatchMaxStops)
+	SHADER_PARAMETER(float, NTMOLumMatchChroma)
 		SHADER_PARAMETER(int32, NTMODebugLightMap)
 		SHADER_PARAMETER(int32, NTMODebugView)
 		SHADER_PARAMETER(float, NTMOChromaAmount)
@@ -2377,6 +2397,18 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 	}
 	bLumMatch = bLumMatch && UseLLF && LumMatchStrength > 0.0f && DebugReference == 0;
 
+	// 1.1.61: colour half of the same match. Kept separate from the strength because the two
+	// were measured separately -- the level was already on target while the hue was 0.10 off
+	// in chromaticity, so tying them together would make one of the two knobs unusable.
+	float LumMatchChroma = FMath::Clamp(MatchSettings->LuminanceMatchChroma, 0.0f, 1.0f);
+	{
+		const float LumMatchChromaOverride = CVarNTMOLumMatchChroma.GetValueOnRenderThread();
+		if (LumMatchChromaOverride >= 0.0f)
+		{
+			LumMatchChroma = FMath::Clamp(LumMatchChromaOverride, 0.0f, 1.0f);
+		}
+	}
+
 	FRDGTextureRef ReferenceLutTexture = LutTexture;
 	if (((bMatchLevel || bLumMatch) && bRefUnreal) || DebugReference == 1)
 	{
@@ -2504,6 +2536,8 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			const bool bLE = (CVarNTMOLocalExposure.GetValueOnRenderThread() != 0)
 				&& LocalExposureBaseTexture != nullptr;
 			PassParameters->NTMOLocalExposureEnabled = bLE ? 1 : 0;
+			PassParameters->NTMOLocalExposureSelfCentred =
+				(CVarNTMOLocalExposureSelfCentred.GetValueOnRenderThread() != 0) ? 1 : 0;
 			PassParameters->NTMOLocalExposureBase = bLE
 				? LocalExposureBaseTexture : SceneColor.Texture;
 			PassParameters->NTMOLocalExposureBaseSampler =
@@ -2586,6 +2620,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		PassParameters->NTMOLumMatchDarkHi = FMath::Max(MatchSettings->LuminanceMatchDarkHi,
 			PassParameters->NTMOLumMatchDarkLo + 1.0e-6f);
 		PassParameters->NTMOLumMatchMaxStops = LumMatchMaxStops;
+		PassParameters->NTMOLumMatchChroma = LumMatchChroma;
 		PassParameters->NTMODebugLightMap = LightMapTexture != nullptr
 			? CVarNTMODebugLightMap.GetValueOnRenderThread() : 0;
 		PassParameters->NTMODebugView = CVarNTMODebugView.GetValueOnRenderThread();

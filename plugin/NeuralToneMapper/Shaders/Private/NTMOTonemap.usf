@@ -100,6 +100,8 @@ float NTMOInputOffset = 0.0f;
 Texture2D<float> NTMOLocalExposureBase;
 SamplerState NTMOLocalExposureBaseSampler;
 int NTMOLocalExposureEnabled;
+/** 1.1.61: pivot the local contrast on the base layer's own frame mean instead of a constant. */
+int NTMOLocalExposureSelfCentred;
 float NTMOLocalExposureHighlightScale;
 float NTMOLocalExposureShadowScale;
 float NTMOLocalExposureMiddleGrey;
@@ -179,6 +181,8 @@ float NTMOLumMatchStrength;
 float NTMOLumMatchDarkLo;
 float NTMOLumMatchDarkHi;
 float NTMOLumMatchMaxStops;
+/** 1.1.61: how much of the reference's chromaticity the match transfers (0..1). */
+float NTMOLumMatchChroma;
 
 /** Chroma compensation applied to the decode path (see NTMO_DecodeChromaCompensate). */
 float NTMOChromaAmount;
@@ -314,16 +318,45 @@ void MainPS(
 		const float LogLum = log2(max(SceneY, 1.0e-6f));
 		const float Base = NTMOLocalExposureBase.SampleLevel(NTMOLocalExposureBaseSampler,
 			TextureUV, 0).r;
-		const float MG = NTMOLocalExposureMiddleGrey;
+		// The pivot the local contrast is measured from.
+		//
+		// A CONSTANT pivot is only correct when the scene already sits at that luminance. The
+		// gain is 2^(-0.2 * (Base - pivot)) with the 0.8 contrast scales this project sets, so
+		// a scene whose base averages 2.6 stops below log2(0.18) gets a uniform +0.5 stops of
+		// lift on top of the local redistribution it actually needs. Measured, same operator,
+		// same project: the shrine (bright, base near the constant) went -0.434 -> -0.095 level
+		// and 0.723 -> 0.536 RMS, while Main_Level (dark) went +0.003 -> +0.528 and 0.245 ->
+		// 0.854. One of them was being given a lift it did not need.
+		//
+		// Local exposure is a LOCAL operator: it is supposed to redistribute level, not move it.
+		// Pivoting on the base layer's own frame mean makes its mean gain exactly 1.0 by
+		// construction, so what is left is the redistribution -- which is the part the shrine
+		// measurement says is worth having. Sixteen stratified taps of a texture that is already
+		// 1/8 resolution; the field is smooth, and 0.25 log2 of error would be 0.05 stops.
+		float Pivot = NTMOLocalExposureMiddleGrey;
+		if (NTMOLocalExposureSelfCentred != 0)
+		{
+			float BaseSum = 0.0f;
+			[unroll] for (int bi = 0; bi < 4; bi++)
+			{
+				[unroll] for (int bj = 0; bj < 4; bj++)
+				{
+					const float2 BaseUV = (float2(bi, bj) + 0.5f) * 0.25f;
+					BaseSum += NTMOLocalExposureBase.SampleLevel(
+						NTMOLocalExposureBaseSampler, BaseUV, 0).r;
+				}
+			}
+			Pivot = BaseSum * 0.0625f;
+		}
 
-		float BaseCentered = Base - MG;
+		float BaseCentered = Base - Pivot;
 		const float ContrastScale = BaseCentered > 0.0f
 			? NTMOLocalExposureHighlightScale : NTMOLocalExposureShadowScale;
 		// Detail is carried through untouched, so the low-frequency part is all that moves.
 		// With DetailStrength = 1 the whole expression collapses to a pull of the base layer
 		// toward the middle grey -- no detail loss, no halo amplification of the detail term.
 		const float DetailLogLum = LogLum - Base;
-		const float LogLocalLum = MG + BaseCentered * ContrastScale + DetailLogLum;
+		const float LogLocalLum = Pivot + BaseCentered * ContrastScale + DetailLogLum;
 		LocalExposureApplied = LinearColor * exp2(LogLocalLum - LogLum);
 	}
 	LinearColor = LocalExposureApplied;
@@ -400,6 +433,25 @@ void MainPS(
 					-NTMOLumMatchMaxStops, NTMOLumMatchMaxStops);
 				DbgLumStops = MatchStops * MatchFade * NTMOLumMatchStrength;
 				Decoded *= exp2(DbgLumStops);
+				// ---- Colour: the reference's chromaticity at THIS pixel's level (1.1.61) ----
+				// The gain above is a scalar, so it moves level and cannot touch hue; measured
+				// on Main_Level that left the picture warm by r +0.10 / b -0.10 in chromaticity
+				// in every band while the level matched to 0.02 stops. View 22 then put the
+				// decoder and its own target side by side at one exposure: the reference is
+				// within +-0.014 of Unreal's chromaticity, the picture is 0.10 off. So the
+				// rotation is the decoder's, and the reference is a measured target for colour
+				// exactly as it already is for level -- not a look being invented here.
+				//
+				// Luminance-preserving by construction: RefTinted is the reference's
+				// chromaticity rescaled to the DECODED luminance, so dot(RefTinted, W) ==
+				// dot(Decoded, W) and this stage can only move colour. MatchFade gates it for
+				// the same reason it gates the gain -- at true black the reference is zero, so
+				// its chromaticity is 0/0 and copying it would darken instead of hue-shift.
+				const float MatchDecY2 = dot(max(Decoded, 0.0f), float3(0.2126f, 0.7152f, 0.0722f));
+				const float MatchRefY2 = dot(MatchRef, float3(0.2126f, 0.7152f, 0.0722f));
+				const float3 MatchTinted = MatchRef * (MatchDecY2 / max(MatchRefY2, 1.0e-6f));
+				Decoded = lerp(Decoded, MatchTinted,
+					saturate(NTMOLumMatchChroma) * MatchFade * NTMOLumMatchStrength);
 				// Hoisted for the diagnostics: view 6 renders log2(decode/reference) in stops
 				// and needs the reference sample this stage already took.
 				DbgRef = max(MatchRef, 1.0e-8f);
@@ -594,6 +646,33 @@ void MainPS(
 				const float3 MRef14 =
 					max(NTMOLutReference.SampleLevel(NTMOLutSampler, MUVW14, 0).rgb, 0.0f);
 				Show = NTMO_DbgLog2Lum(MRef14).xxx;
+			}
+		}
+		// 22 = COLOUR split screen, same mirror mapping as 14: left half is the finished
+		// picture, right half is the reference at the SAME scene point, so pixel i on the
+		// left and pixel i+Width/2 on the right are one scene sample rendered two ways.
+		//
+		// Added because the per-band chromaticity measurement (chroma1.py on J_ue/J_p) read
+		// the plugin warm by r +0.09 / b -0.09 in every band while the luminance matched to
+		// 0.02 stops: the level correction is a scalar and cannot move hue, so the hue error
+		// has to live in either the decode or the input -- and the two are only separable by
+		// putting the reference and the picture side by side in one exposure. View 6 answers
+		// this question for luminance and there was no colour counterpart.
+		if (NTMODebugView == 22)
+		{
+			if (TextureUV.x < 0.5f)
+			{
+				Show = Mapped;
+			}
+			else
+			{
+				const float2 MUV22 = float2((TextureUV.x - 0.5f), TextureUV.y);
+				const float3 MScene22 = NTMOSceneColor.SampleLevel(NTMOSceneColorSampler, MUV22, 0).rgb;
+				const float3 MBloom22 = NTMOBloom.SampleLevel(NTMOBloomSampler, MUV22, 0).rgb;
+				const float3 MLinear22 = max(MScene22 * NTMOSceneColorTint + MBloom22, 0.0f) * Exposure;
+				const float3 MUVW22 =
+					saturate(NTMO_LinearToLutIndex(MLinear22)) * NTMOLutScale + NTMOLutOffset;
+				Show = max(NTMOLutReference.SampleLevel(NTMOLutSampler, MUVW22, 0).rgb, 0.0f);
 			}
 		}
 		// 15 = what the low-frequency trim thinks the error is (log2 decode/reference per

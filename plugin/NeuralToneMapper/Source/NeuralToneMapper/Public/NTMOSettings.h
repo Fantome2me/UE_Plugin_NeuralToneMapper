@@ -557,6 +557,26 @@ public:
 	float LuminanceMatchMaxStops = 3.0f;
 
 	/**
+	 * How much of the reference's CHROMATICITY the luminance match transfers (1.1.61).
+	 *
+	 * The luminance match is a scalar gain, so by construction it cannot move hue -- and hue
+	 * was the whole of the remaining difference on Main_Level: measured per luminance band,
+	 * the plugin's chromaticity was r +0.10 / b -0.10 away from Unreal's in every band while
+	 * the level matched to 0.02 stops, and the reference (the engine's own curve evaluated on
+	 * the very same input colour) landed within +-0.014 of Unreal's. So the rotation is the
+	 * decoder's, and the reference is a measured target rather than an invention.
+	 *
+	 * The transfer is luminance-preserving by construction -- the reference's chromaticity is
+	 * rescaled to the DECODED luminance -- so this knob moves colour and nothing else, and
+	 * the level the luminance match landed cannot drift with it.
+	 *
+	 * 1 (default) takes the project's colour relations; 0 leaves the decode's own, which is
+	 * measurable with r.NTMO.LumMatchChroma 0 for A/B.
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Luminance Match", meta = (ClampMin = "0.0", ClampMax = "1.0", DisplayName = "Colour Match"))
+	float LuminanceMatchChroma = 1.0f;
+
+	/**
 	 * Chroma compensation for the DECODE path (1.1.12).
 	 *
 	 * The LUT path has had Chroma Compensation since 1.0.7; the decode path that actually
