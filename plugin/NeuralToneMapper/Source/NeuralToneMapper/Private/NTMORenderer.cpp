@@ -1,4 +1,4 @@
-// Copyright (c) 2026. All Rights Reserved.
+﻿// Copyright (c) 2026. All Rights Reserved.
 
 #include "NTMORenderer.h"
 #include "Async/Async.h"
@@ -129,7 +129,9 @@ static TAutoConsoleVariable<float> CVarNTMOCurvePower(
 	TEXT("Main_Level's whole frame goes +0.558 -> +0.363 and its RMS 0.954 -> 0.688. Every\n")
 	TEXT("headline metric on both maps improves except the shrine's whole frame, which moves\n")
 	TEXT("0.04 stops darker. The pattern is the only place 0.85 was exact, and 0.90 costs it\n")
-	TEXT("about 0.1 stops in the toe -- a smaller error than either real map had.\n")
+	TEXT("up to 1.0 stops at 2^-8 (measured, not estimated -- an earlier note said 0.1).\n")
+	TEXT("That cost is accepted because the acceptance criteria are the real maps, and both\n")
+	TEXT("were worse than 1.0 stops there at 0.85.\n")
 	TEXT("-1 uses the engine's own formula (2.2/DisplayGamma)."),
 	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOCurvePowerFadeLo(
@@ -2669,6 +2671,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 
 	return FScreenPassTexture(Output);
 }
+
 
 
 
