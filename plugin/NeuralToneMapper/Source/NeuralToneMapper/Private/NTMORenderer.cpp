@@ -173,8 +173,20 @@ static TAutoConsoleVariable<int32> CVarNTMOLocalExposure(
 	TEXT("r.NTMO.LocalExposure"),
 	0,
 	TEXT("Reproduce Unreal's local exposure (the bilateral-grid stage it applies before the\n")
-	TEXT("tone curve). 0 until the box-blur approximation measures better than doing nothing;\n")
-	TEXT("1 enables it."),
+	TEXT("tone curve). Default 0.\n")
+	TEXT("\n")
+	TEXT("1.1.67 tried to default this to 1 and had to back it out. The case for it was the\n")
+	TEXT("shrine: -0.434 level / 0.723 RMS without it, -0.095 / 0.536 with it. But that one good\n")
+	TEXT("capture is not reproducible. With this stage OFF the shrine's plugin-on captures land\n")
+	TEXT("at 0.0948 / 0.0975 / 0.0948 / 0.0948 mean linear Y -- tight. With it ON they land at\n")
+	TEXT("0.1205 / 0.0853 / 0.0902, a 0.5-stop scatter. The stage is a gain of\n")
+	TEXT("2^(-0.2*(Base-pivot)), so it amplifies whatever exposure state the process happens to\n")
+	TEXT("be in; turning it on makes the output less reproducible, not more correct.\n")
+	TEXT("\n")
+	TEXT("On Main_Level the cost was measured properly (same-state against a plugin-off capture):\n")
+	TEXT("level +0.002 -> -0.050, dark +0.067 -> +0.084, RMS 0.251 -> 0.280. That part is real\n")
+	TEXT("and small. It is the shrine side that cannot be trusted yet.\n")
+	TEXT("1 enables it for A/B."),
 	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<int32> CVarNTMOLocalExposureSelfCentred(
 	TEXT("r.NTMO.LocalExposureSelfCentred"),
