@@ -709,6 +709,7 @@ public:
 		SHADER_PARAMETER_SAMPLER(SamplerState, NTMOLocalExposureBaseSampler)
 		SHADER_PARAMETER(int32, NTMOLocalExposureEnabled)
 		SHADER_PARAMETER(int32, NTMOLocalExposureSelfCentred)
+		SHADER_PARAMETER(float, NTMOLocalExposureMGCompensation)
 		SHADER_PARAMETER(float, NTMOLocalExposureHighlightScale)
 		SHADER_PARAMETER(float, NTMOLocalExposureShadowScale)
 		SHADER_PARAMETER(float, NTMOLocalExposureMiddleGrey)
@@ -2537,7 +2538,12 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 				&& LocalExposureBaseTexture != nullptr;
 			PassParameters->NTMOLocalExposureEnabled = bLE ? 1 : 0;
 			PassParameters->NTMOLocalExposureSelfCentred =
-				(CVarNTMOLocalExposureSelfCentred.GetValueOnRenderThread() != 0) ? 1 : 0;
+				FMath::Clamp(CVarNTMOLocalExposureSelfCentred.GetValueOnRenderThread(), 0, 2);
+			// PostProcessLocalExposure.cpp:199 — the engine folds this into its pivot. The
+			// division by the exposure-compensation terms at :204 is left out; it is 1 unless
+			// an exposure-compensation curve is in use, which this project does not set.
+			PassParameters->NTMOLocalExposureMGCompensation = FMath::Pow(2.0f, FMath::Clamp(
+				View.FinalPostProcessSettings.LocalExposureMiddleGreyBias, -8.0f, 8.0f));
 			PassParameters->NTMOLocalExposureBase = bLE
 				? LocalExposureBaseTexture : SceneColor.Texture;
 			PassParameters->NTMOLocalExposureBaseSampler =

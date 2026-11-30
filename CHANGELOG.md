@@ -41,6 +41,91 @@ log2 误差的均方根（档）；色度 = 通道 max/min 中位数的相对差
 
 ---
 
+## 1.1.62 — 两个假设被证伪；土地庙的 −0.4 档就是引擎的 local exposure
+
+### 一句话
+
+这一版**没有改善任何指标**。它做的是把 1.1.61 留下的两个猜测各自做成可证伪的对照，然后
+把它们都否掉，并把引擎那条 local exposure 的**精确**取中灰方式接进来（对别的工程有用，
+对本工程的两个指标没用）。诚实的版本说明应该长这样。
+
+### 假设一：中灰应该跟曝光走 —— 证伪
+
+1.1.61 判定 local exposure 不能用，理由是它是「固定中灰 + 场景相关的整体抬升」。引擎的写法是
+
+```glsl
+// PostProcessTonemap.usf:419
+const float2 EyeAdaptationData = EyeAdaptationBuffer[0].xw;   // .y 就是 buffer 的 .w
+MiddleGreyLumValue = log2(0.18 * EyeAdaptationData.y * LocalExposure_MiddleGreyExposureCompensation);
+```
+
+而插件写的是 `log2(0.18 * 2^AutoExposureBias)`——**从不读 buffer**。看起来正中要害。
+于是新增 `r.NTMO.LocalExposureSelfCentred 2`，逐字照抄上面那条（加上
+`LocalExposureMiddleGreyBias`）。
+
+实测：
+
+| | 固定中灰（1.1.61） | 引擎中灰（1.1.62） |
+|---|---|---|
+| Main_Level 整帧 / RMS | +0.528 / 0.854 | **+0.530 / 0.854** |
+| 土地庙 整帧 / RMS | −0.095 / 0.536 | **−0.066 / 0.531** |
+
+Main_Level 一动没动，土地庙动了 0.03 档。也就是说 `EyeAdaptationBuffer[0].w ≈ 2^Bias` 在这
+两张图上都成立，**中灰从来不是判别项**。1.1.61 的撤回成立，而且这次是从两头封死：
+local exposure 真的是一张图受益、另一张图受害，不是一个可以调对的常数。
+
+保留 `SelfCentred 2` 作为默认的取值方式：它比常数更接近引擎的定义，对
+`EyeAdaptationBuffer[0].w ≠ 2^Bias` 的工程（用了 exposure compensation curve 的）才有区别。
+
+### 假设二：土地庙的 −0.4 档是 bloom —— 证伪
+
+土地庙是明亮、雾重的图，Main_Level 是暗的、几乎不 bloom。引擎在
+`PostProcessTonemap.usf:526` 把 bloom 加进**色调曲线之前**的输入
+（`FinalLinearColor += Bloom * (...)`，随后 `ColorLookupTable(FinalLinearColor)`），插件也在
+同一位置加。但如果插件拿到的 bloom 偏小，输入就会按场景的 bloom 量整体偏暗，而**亮度匹配
+看不见这件事**——参考也是用同一份偏小输入烘的。
+
+把 bloom 整个关掉即可证伪：
+
+| 土地庙 | 整帧 | 暗部 | RMS |
+|---|---|---|---|
+| bloom 开（默认） | −0.401 | −0.531 | 0.710 |
+| bloom 关 | **−0.448** | **−0.608** | **1.407** |
+
+关掉之后误差**变大**，不是变小。bloom 处理不是土地庙的原因。
+
+### 那 −0.4 档到底是什么
+
+把所有测过的项排掉之后，剩下的只能是这一项：**引擎在 `PostProcessTonemap.usf:523` 对场景项
+乘了一个逐像素 `LocalExposure`，插件没有这个值。**
+
+```glsl
+FinalLinearColor = SceneColor.rgb * SceneColorTint
+                 * (OneOverPreExposure * GlobalExposure * VignetteMask * LocalExposure);
+FinalLinearColor += Bloom * (OneOverPreExposure * GlobalExposure * VignetteMask);   // bloom 不过 LE
+```
+
+这个值由引擎在自己的 pass 里、用一张 **bilateral grid**（`LumBilateralGrid`）算出来，直接喂给
+tonemap pass 的参数结构——**插件在 `ReplacingTonemapper` 这个位置上拿不到那张纹理**。插件能
+做到的只是用自己 1/8 分辨率的 box blur 近似它，而这个近似在土地庙上偏强、在 Main_Level 上
+多给了 0.53 档。所以：
+
+- 土地庙的 −0.401 / −0.531 / 0.710 里，**绝大部分就是引擎 local exposure 的贡献**（打开插件的
+  近似版能到 −0.066 / +0.503 / 0.531，符号和位置都对，只是量不对）；
+- Main_Level 的 ±0.28 档带状误差是同一件事的小量版本。
+- 这个结不打掉，两张图都不可能同时收敛。要么精确复现引擎的 bilateral grid（新 pass，工作量最大、
+  但这是唯一能同时满足两张图的路），要么承认这一项无法在 `ReplacingTonemapper` 位置上闭合。
+
+### 本版改动
+
+- `r.NTMO.LocalExposureSelfCentred` 变成三值：0 = 固定中灰（1.1.61），1 = base 层本帧均值，
+  **2 = 引擎的 `log2(0.18 * EyeAdaptationBuffer[0].w * 2^MiddleGreyBias)`（默认）**。
+- `r.NTMO.LocalExposure` 仍然默认 0：它在土地庙上是改善、在 Main_Level 上是净损失，方向相反且
+  量级同阶（+0.34 / +0.53 档），不能当默认打开。
+- 无设置默认值变化，成片与 1.1.61 逐像素一致；上面两条撤回写进这里，避免以后再测一遍。
+
+---
+
 ## 1.1.61 — 颜色匹配：把「蓝色不见了」从解码器身上拿掉
 
 ### 一句话

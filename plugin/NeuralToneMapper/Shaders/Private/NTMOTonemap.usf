@@ -100,8 +100,14 @@ float NTMOInputOffset = 0.0f;
 Texture2D<float> NTMOLocalExposureBase;
 SamplerState NTMOLocalExposureBaseSampler;
 int NTMOLocalExposureEnabled;
-/** 1.1.61: pivot the local contrast on the base layer's own frame mean instead of a constant. */
+/**
+ * Which pivot the local contrast is measured from.
+ * 0 = the fixed middle grey (1.1.61 and earlier), 1 = the base layer's own frame mean,
+ * 2 = the engine's own formula, log2(0.18 * EyeAdaptationBuffer[0].w * MGCompensation).
+ */
 int NTMOLocalExposureSelfCentred;
+/** 2^LocalExposureMiddleGreyBias: the PP setting term the engine folds into its pivot. */
+float NTMOLocalExposureMGCompensation;
 float NTMOLocalExposureHighlightScale;
 float NTMOLocalExposureShadowScale;
 float NTMOLocalExposureMiddleGrey;
@@ -334,7 +340,19 @@ void MainPS(
 		// measurement says is worth having. Sixteen stratified taps of a texture that is already
 		// 1/8 resolution; the field is smooth, and 0.25 log2 of error would be 0.05 stops.
 		float Pivot = NTMOLocalExposureMiddleGrey;
-		if (NTMOLocalExposureSelfCentred != 0)
+		if (NTMOLocalExposureSelfCentred == 2 && NTMOApplyExposure != 0)
+		{
+			// PostProcessTonemap.usf:419 in the engine, verbatim:
+			//     const float2 EyeAdaptationData = EyeAdaptationBuffer[0].xw;   // .y here is [0].w
+			//     MiddleGreyLumValue = log2(0.18 * EyeAdaptationData.y * MGCompensation);
+			// The plugin read only [0].x (GlobalExposure) and built its middle grey from
+			// AutoExposureBias instead, so its pivot was a CONSTANT while the engine's follows
+			// the eye adaptation. That is exactly the scene-dependent uniform lift 1.1.61
+			// measured: +0.53 stops on Main_Level, -0.34 on the shrine, from the same setting.
+			Pivot = log2(max(0.18f * NTMOEyeAdaptationBuffer[0].w
+				* NTMOLocalExposureMGCompensation, 1.0e-6f));
+		}
+		else if (NTMOLocalExposureSelfCentred == 1)
 		{
 			float BaseSum = 0.0f;
 			[unroll] for (int bi = 0; bi < 4; bi++)
