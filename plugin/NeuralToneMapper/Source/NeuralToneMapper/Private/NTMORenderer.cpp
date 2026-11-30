@@ -1,4 +1,4 @@
-﻿// Copyright (c) 2026. All Rights Reserved.
+// Copyright (c) 2026. All Rights Reserved.
 
 #include "NTMORenderer.h"
 #include "Async/Async.h"
@@ -196,6 +196,23 @@ static TAutoConsoleVariable<float> CVarNTMOSceneTintScale(
 	TEXT("r.NTMO.SceneTintScale"),
 	1.0f,
 	TEXT("Multiplies NTMOSceneColorTint. Diagnostic only."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<int32> CVarNTMOLumMatch(
+	TEXT("r.NTMO.LumMatch"),
+	-1,
+	TEXT("Per-pixel LUMINANCE match onto the project's own curve (1.1.59). This is the level\n")
+	TEXT("correction; it is a scalar gain, so it cannot change any pixel's chromaticity.\n")
+	TEXT("-1: follow settings (default), 0: off, 1: on"),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOLumMatchStrength(
+	TEXT("r.NTMO.LumMatchStrength"),
+	-1.0f,
+	TEXT("How much of the measured luminance gain to apply. -1 follows settings (default 1)."),
+	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOLumMatchMaxStops(
+	TEXT("r.NTMO.LumMatchMaxStops"),
+	-1.0f,
+	TEXT("Clamp on the luminance match in either direction, in stops. -1 follows settings (3)."),
 	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<int32> CVarNTMOTrimChroma(
 	TEXT("r.NTMO.TrimChroma"),
@@ -452,6 +469,13 @@ static TAutoConsoleVariable<float> CVarNTMOPullLift(
 	TEXT("Largest LIFT the per-pixel pull may apply, in stops. 0 restores the one-sided 1.1.13\n"
 	     "behaviour, where the pull can only darken."),
 	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOPullMaxStops(
+	TEXT("r.NTMO.PullMaxStops"),
+	0.75f,
+	TEXT("Largest DARKENING the per-pixel pull may apply, in stops (default 0.75).\n")
+	TEXT("Raise it together with PullOutLo/PullOutHi when the pull is used as a whole-range\n")
+	TEXT("luminance match instead of a near-black-only one."),
+	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOPullLo(
 	TEXT("r.NTMO.PullLo"),
 	0.0008f,
@@ -697,6 +721,11 @@ public:
 		SHADER_PARAMETER(float, NTMOMatchGuardDarkHi)
 		SHADER_PARAMETER(float, NTMOTrimGuard)
 		SHADER_PARAMETER(int32, NTMOTrimChroma)
+	SHADER_PARAMETER(int32, NTMOLumMatchEnabled)
+	SHADER_PARAMETER(float, NTMOLumMatchStrength)
+	SHADER_PARAMETER(float, NTMOLumMatchDarkLo)
+	SHADER_PARAMETER(float, NTMOLumMatchDarkHi)
+	SHADER_PARAMETER(float, NTMOLumMatchMaxStops)
 		SHADER_PARAMETER(int32, NTMODebugLightMap)
 		SHADER_PARAMETER(int32, NTMODebugView)
 		SHADER_PARAMETER(float, NTMOChromaAmount)
@@ -712,6 +741,7 @@ public:
 		SHADER_PARAMETER(float, NTMOPullOutHi)
 		SHADER_PARAMETER(float, NTMOPullStrength)
 		SHADER_PARAMETER(float, NTMOPullLiftMaxStops)
+	SHADER_PARAMETER(float, NTMOPullMaxStops)
 		RENDER_TARGET_BINDING_SLOTS()
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -2300,8 +2330,28 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 	const bool bRefUnreal = (RefOverride < 0)
 		? MatchSettings->bMatchAgainstUnrealCurve
 		: (RefOverride != 0);
+	// ---- Luminance match (1.1.59) ----------------------------------------
+	// Resolved BEFORE the bake below, because it needs the same reference LUT the trim used
+	// and the bake is what decides whether that LUT exists. It is the level correction now:
+	// a scalar gain onto the reference's luminance, so it moves level and never colour.
+	const int32 LumMatchOverride = CVarNTMOLumMatch.GetValueOnRenderThread();
+	bool bLumMatch = (LumMatchOverride < 0)
+		? MatchSettings->bMatchUnrealLuminance
+		: (LumMatchOverride != 0);
+	float LumMatchStrength = FMath::Clamp(MatchSettings->LuminanceMatchStrength, 0.0f, 1.0f);
+	{
+		const float StrengthOverride = CVarNTMOLumMatchStrength.GetValueOnRenderThread();
+		if (StrengthOverride >= 0.0f) { LumMatchStrength = FMath::Clamp(StrengthOverride, 0.0f, 1.0f); }
+	}
+	float LumMatchMaxStops = FMath::Clamp(MatchSettings->LuminanceMatchMaxStops, 0.25f, 4.0f);
+	{
+		const float StopsOverride = CVarNTMOLumMatchMaxStops.GetValueOnRenderThread();
+		if (StopsOverride > 0.0f) { LumMatchMaxStops = FMath::Clamp(StopsOverride, 0.25f, 4.0f); }
+	}
+	bLumMatch = bLumMatch && UseLLF && LumMatchStrength > 0.0f && DebugReference == 0;
+
 	FRDGTextureRef ReferenceLutTexture = LutTexture;
-	if ((bMatchLevel && bRefUnreal) || DebugReference == 1)
+	if (((bMatchLevel || bLumMatch) && bRefUnreal) || DebugReference == 1)
 	{
 		// Unreal's response, baked once per frame from the same grading parameters and the
 		// curve the post process volume actually resolves to. 33^3 texels of pure maths --
@@ -2310,7 +2360,13 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		BakeLut(KnotsBuffer, ReferenceLutTexture, 1);
 	}
 
-	if (bMatchLevel)
+	// The ratio pass has TWO independent consumers: the per-cell trim (bMatchLevel) and the
+	// local-exposure base layer. Gating the whole pass on the trim meant that switching the
+	// trim off -- which 1.1.59 does by default, because the luminance match replaced it --
+	// silently disabled local exposure as well: measured as a level change of 0.002 stops
+	// between r.NTMO.LocalExposure 0 and 1 on Main_Level, i.e. the switch did nothing.
+	const bool bLocalExposure = CVarNTMOLocalExposure.GetValueOnRenderThread() != 0;
+	if (bMatchLevel || bLocalExposure)
 	{
 		const FIntPoint SrcSize = SceneColor.ViewRect.Size();
 		RatioLowExtent = FIntPoint(FMath::Max(1, SrcSize.X / 8), FMath::Max(1, SrcSize.Y / 8));
@@ -2323,7 +2379,6 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		// Local exposure base layer. The ratio pass writes the per-cell log luminance it
 		// already had to compute; the blur below turns that into the low-frequency field the
 		// local exposure formula compresses.
-		const bool bLocalExposure = CVarNTMOLocalExposure.GetValueOnRenderThread() != 0;
 		FRDGTextureRef LogLumTex = GraphBuilder.CreateTexture(
 			FRDGTextureDesc::Create2D(RatioLowExtent, PF_R32_FLOAT, FClearValueBinding::None,
 				TexCreate_ShaderResource | TexCreate_UAV),
@@ -2494,6 +2549,16 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		PassParameters->NTMOTrimGuard = FMath::Clamp(CVarNTMOTrimGuard.GetValueOnRenderThread(),
 			-1.0f, 1.0f);
 		PassParameters->NTMOTrimChroma = (CVarNTMOTrimChroma.GetValueOnRenderThread() != 0) ? 1 : 0;
+		// The decode path can only be measured against a reference that came from Unreal's
+		// own film curve; with the plugin's LUT as the reference the correction would pull
+		// the decode onto a curve it already half agrees with.
+		PassParameters->NTMOLumMatchEnabled =
+			(bLumMatch && ReferenceLutTexture != LutTexture) ? 1 : 0;
+		PassParameters->NTMOLumMatchStrength = LumMatchStrength;
+		PassParameters->NTMOLumMatchDarkLo = FMath::Max(MatchSettings->LuminanceMatchDarkLo, 0.0f);
+		PassParameters->NTMOLumMatchDarkHi = FMath::Max(MatchSettings->LuminanceMatchDarkHi,
+			PassParameters->NTMOLumMatchDarkLo + 1.0e-6f);
+		PassParameters->NTMOLumMatchMaxStops = LumMatchMaxStops;
 		PassParameters->NTMODebugLightMap = LightMapTexture != nullptr
 			? CVarNTMODebugLightMap.GetValueOnRenderThread() : 0;
 		PassParameters->NTMODebugView = CVarNTMODebugView.GetValueOnRenderThread();
@@ -2534,20 +2599,25 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			PassParameters->NTMOPullStrength = FMath::Clamp(CVarNTMOPull.GetValueOnRenderThread(), 0.0f, 1.0f);
 			PassParameters->NTMOPullLiftMaxStops = FMath::Clamp(
 				CVarNTMOPullLift.GetValueOnRenderThread(), 0.0f, 3.0f);
+			PassParameters->NTMOPullMaxStops = FMath::Clamp(
+				CVarNTMOPullMaxStops.GetValueOnRenderThread(), 0.0f, 3.0f);
 		{
 			static bool bLoggedState = false;
 			if (!bLoggedState)
 			{
 				bLoggedState = true;
 				UE_LOG(LogTemp, Warning,
-					TEXT("[NTMO] STATE outdev=%d match=%d ratio=%d refEnabled=%d exact=%d refContrast=%.2f pull=%.2f strength=%.2f window=[%.2f,%.2f]"),
+					TEXT("[NTMO] STATE outdev=%d match=%d ratio=%d refEnabled=%d exact=%d refContrast=%.2f pull=%.2f strength=%.2f window=[%.2f,%.2f] lumMatch=%d/%.2f/%.2f"),
 					ShaderOutputDevice, bMatchLevel ? 1 : 0, bRatioApplied ? 1 : 0,
 					(int32)PassParameters->NTMOLutReferenceEnabled,
 					ResolvedExactRef,
 					ResolvedRefContrast,
 					PassParameters->NTMOPullStrength,
 					PassParameters->NTMORatioStrength,
-					PassParameters->NTMORatioLo, PassParameters->NTMORatioHi);
+					PassParameters->NTMORatioLo, PassParameters->NTMORatioHi,
+					(int32)PassParameters->NTMOLumMatchEnabled,
+					PassParameters->NTMOLumMatchStrength,
+					PassParameters->NTMOLumMatchMaxStops);
 			}
 		}
 		}

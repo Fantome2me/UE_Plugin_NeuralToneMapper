@@ -163,6 +163,23 @@ float NTMOTrimGuard;
 int NTMOTrimChroma;
 /** 1 = show Unlit, 2 = show log2(E). Diagnostics only; the image is otherwise replaced. */
 int NTMODebugLightMap;
+
+// ---- Per-pixel LUMINANCE match (1.1.59) ------------------------------------
+// Replaces the per-channel trim as the level correction. One reference sample at this
+// pixel's own colour gives the luminance the project's own curve would produce here; the
+// ratio to the decode's luminance is the gain, and it is a SCALAR, so no pixel's chromaticity
+// can move. That is the whole difference from the 1.1.10 trim, measured on Main_Level:
+//
+//   per-channel trim on (1.1.58)   level +0.39   frame saturation -23.4%
+//   per-channel trim off           level +1.07   frame saturation  -0.4%
+//
+// i.e. the trim was buying level with colour. This buys it with level.
+int NTMOLumMatchEnabled;
+float NTMOLumMatchStrength;
+float NTMOLumMatchDarkLo;
+float NTMOLumMatchDarkHi;
+float NTMOLumMatchMaxStops;
+
 /** Chroma compensation applied to the decode path (see NTMO_DecodeChromaCompensate). */
 float NTMOChromaAmount;
 /** Screen vignette: intensity from the post process volume, aspect from the view rect. */
@@ -190,8 +207,13 @@ float NTMOPullHi;
 float NTMOPullOutLo;
 float NTMOPullOutHi;
 float NTMOPullStrength;
-/** Largest darkening the pull may apply, in stops. A bound, not a tuning knob. */
-#define NTMOPullMaxStops 0.75f
+/** Largest darkening the pull may apply, in stops. A bound, not a tuning knob. Was a
+ *  compile-time 0.75 while the pull only ever acted on the near-black band, where a
+ *  correction larger than that is a symptom rather than a target. Widening the window to
+ *  the whole range made the same bound the thing that stopped the correction: the
+ *  measured error on Main_Level's shadows is +1.88 stops with the trim off, so a 0.75
+ *  bound silently caps the fix at 40% of the problem. */
+float NTMOPullMaxStops;
 /** Largest LIFT the pull may apply, in stops (1.1.18: the pull used to only darken, so a
  *  decoder darker than the reference could not be corrected at all). */
 float NTMOPullLiftMaxStops;
@@ -343,6 +365,8 @@ void MainPS(
 	float3 DbgRef = float3(0.0f, 0.0f, 0.0f);
 	// x = pull weight, y = trim guard, z = 'lit', w = the pull's signed stop request.
 	float4 DbgGates = float4(0.0f, 0.0f, 0.0f, 0.0f);
+	/** Stops the 1.1.59 luminance match actually applied, for r.NTMO.DebugView 19. */
+	float DbgLumStops = 0.0f;
 
 	if (LLFMix > 0) {
 		float4 reconstruction=LLFImage.SampleLevel(NTMOLocalCorrectionSampler,TextureUV,0);
@@ -355,6 +379,28 @@ void MainPS(
 				? NTMOLightMap.SampleLevel(NTMOLightMapSampler, TextureUV, 0).r
 				: 0.0f;
 			float3 Decoded=NTMO117Decode(LinearColor,reconstruction.rgb);
+			// ---- Per-pixel LUMINANCE match (1.1.59) ------------------------
+			// The level correction, and the only one. It is deliberately a scalar: the
+			// 1.1.10..1.1.58 per-channel trim landed the level on Unreal by rotating each
+			// pixel's hue onto the reference's, which is a filter, not a tone curve.
+			if (NTMOLumMatchEnabled != 0)
+			{
+				const float3 MatchUVW =
+					saturate(NTMO_LinearToLutIndex(LinearColor)) * NTMOLutScale + NTMOLutOffset;
+				const float3 MatchRef =
+					max(NTMOLutReference.SampleLevel(NTMOLutSampler, MatchUVW, 0).rgb, 0.0f);
+				const float3 LumaWeightsLM = float3(0.2126f, 0.7152f, 0.0722f);
+				const float MatchRefY = dot(MatchRef, LumaWeightsLM);
+				const float MatchDecY = max(dot(max(Decoded, 0.0f), LumaWeightsLM), 1.0e-6f);
+				// At true black the reference is zero, so the ratio is not a measurement.
+				// Fading the gain out there is what keeps the decoder's toe -- and keeps
+				// "correct the level" from turning into "make the shadows black".
+				const float MatchFade = smoothstep(NTMOLumMatchDarkLo, NTMOLumMatchDarkHi, MatchRefY);
+				const float MatchStops = clamp(log2(max(MatchRefY, 1.0e-6f) / MatchDecY),
+					-NTMOLumMatchMaxStops, NTMOLumMatchMaxStops);
+				DbgLumStops = MatchStops * MatchFade * NTMOLumMatchStrength;
+				Decoded *= exp2(DbgLumStops);
+			}
 			// ---- Pull the LOW-FREQUENCY response back onto the project's ----
 			// Per channel, so it corrects level, hue and saturation together. Where the
 			// ratio already sits inside [Lo, Hi] this evaluates to exactly 1.0 and the
@@ -510,6 +556,9 @@ void MainPS(
 				/ dot(DbgRef, float3(0.2126f, 0.7152f, 0.0722f)))).xxx;
 		}
 		if (NTMODebugView == 7) { Show = DbgGates.xyz; }
+		// 19 = the luminance match's own gain, in stops, +-2. This is the number the level
+		// correction acts on and the one to look at when a frame comes out flat or dark.
+		if (NTMODebugView == 19) { Show = NTMO_DbgStops(DbgLumStops).xxx; }
 		if (NTMODebugView == 8) { Show = NTMO_DbgStops(DbgGates.w).xxx; }
 		// 9 = the exposure this pass applies, 10 = View.OneOverPreExposure alone.
 		// Both over +/-8 stops: 0.5 means 1.0, 1.0 means 16, 0.0 means 1/16.

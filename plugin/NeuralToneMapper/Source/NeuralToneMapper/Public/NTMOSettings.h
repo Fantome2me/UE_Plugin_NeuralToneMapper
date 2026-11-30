@@ -349,9 +349,15 @@ public:
 	/**
 	 * Enable the low-frequency tonal match. Off restores the raw 1.1.7 decode, so it is
 	 * also the A/B switch for the whole feature.
+	 *
+	 * 1.1.59 defaults this OFF. It corrects level per channel, and a per-channel gain
+	 * derived from the ratio between two different hues is a hue rotation: measured on
+	 * Main_Level it restores the level from +1.07 stops to +0.39 while costing 23.4% of
+	 * the frame's saturation. The luminance match below does the same level correction
+	 * with a scalar, which cannot touch chromaticity; this stays as the A/B switch.
 	 */
 	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (DisplayName = "Match Unreal Tonal Level"))
-	bool bMatchUnrealTonalLevel = true;
+	bool bMatchUnrealTonalLevel = false;
 
 	/**
 	 * Bottom edge of the window, in stops relative to Unreal's response. Negative values
@@ -504,6 +510,51 @@ public:
 
 	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "0.001", ClampMax = "4.0", DisplayName = "Lit Above"))
 	float LightUnlitHi = 0.060f;
+
+	// -----------------------------------------------------------------------
+	// Luminance match (NTM 1.1.59)
+	//
+	// The 1.1.10..1.1.58 chain corrected the decode's level PER CHANNEL on a 1/8 grid.
+	// Measured on Main_Level that is not a level correction at all: with it off the decode
+	// is +1.07 stops bright but its frame saturation is within 0.4% of Unreal's, and with
+	// it on the level lands at +0.39 while the saturation falls 23.4%. A per-channel gain
+	// whose value is the ratio between two different hues is a hue rotation; the trim was
+	// buying level with colour, which is exactly what a tonal relationship is not.
+	//
+	// This group does the same job with a scalar. One reference-LUT sample at this pixel's
+	// own colour gives the luminance the project's own curve would produce for it; the
+	// ratio to the decode's luminance is the gain. Being scalar, it cannot move any
+	// pixel's chromaticity -- only its level -- so a shadow keeps the hue the decoder gave
+	// it.
+	// -----------------------------------------------------------------------
+
+	/** Enable the per-pixel luminance match. This is the level correction now. */
+	UPROPERTY(config, EditAnywhere, Category = "Luminance Match", meta = (DisplayName = "Match Unreal Luminance"))
+	bool bMatchUnrealLuminance = true;
+
+	/**
+	 * How much of the measured gain to apply. 1 lands the decoded luminance on the
+	 * project's own curve; 0 leaves the decode alone (the A/B switch).
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Luminance Match", meta = (ClampMin = "0.0", ClampMax = "1.0", DisplayName = "Strength"))
+	float LuminanceMatchStrength = 1.0f;
+
+	/**
+	 * Reference luminance below which the match fades out, and the value at which it is
+	 * fully applied. This is the only gate: at true black the project's own curve returns
+	 * zero, so a gain computed there would crush the decoder's toe and bring back dead
+	 * black. 0.0002 is sRGB 0.016 display -- darker than any surface the decoder's floor
+	 * was added for, so the floor survives and everything above it is matched.
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Luminance Match", meta = (ClampMin = "0.0", ClampMax = "0.01", DisplayName = "Fade Out Below"))
+	float LuminanceMatchDarkLo = 0.0002f;
+
+	UPROPERTY(config, EditAnywhere, Category = "Luminance Match", meta = (ClampMin = "0.0001", ClampMax = "0.05", DisplayName = "Fully Above"))
+	float LuminanceMatchDarkHi = 0.002f;
+
+	/** Bound on the correction in either direction, in stops. A guard rail, not a knob. */
+	UPROPERTY(config, EditAnywhere, Category = "Luminance Match", meta = (ClampMin = "0.25", ClampMax = "4.0", DisplayName = "Max Stops"))
+	float LuminanceMatchMaxStops = 3.0f;
 
 	/**
 	 * Chroma compensation for the DECODE path (1.1.12).
