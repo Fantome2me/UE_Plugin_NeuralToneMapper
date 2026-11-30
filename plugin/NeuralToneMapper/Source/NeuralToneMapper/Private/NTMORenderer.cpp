@@ -197,6 +197,13 @@ static TAutoConsoleVariable<float> CVarNTMOSceneTintScale(
 	1.0f,
 	TEXT("Multiplies NTMOSceneColorTint. Diagnostic only."),
 	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<int32> CVarNTMOTrimChroma(
+	TEXT("r.NTMO.TrimChroma"),
+	1,
+	TEXT("0: the per-cell trim moves luminance only, leaving the decoder's chroma alone.\n")
+	TEXT("1: per channel, which pulls chromaticity onto the neutral reference -- the pre-1.1.58\n")
+	TEXT("behaviour, measured at -23% saturation on Main_Level."),
+	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<float> CVarNTMOOutputOffset(
 	TEXT("r.NTMO.OutputOffset"),
 	0.0f,
@@ -689,6 +696,7 @@ public:
 		SHADER_PARAMETER(float, NTMOMatchGuardDarkLo)
 		SHADER_PARAMETER(float, NTMOMatchGuardDarkHi)
 		SHADER_PARAMETER(float, NTMOTrimGuard)
+		SHADER_PARAMETER(int32, NTMOTrimChroma)
 		SHADER_PARAMETER(int32, NTMODebugLightMap)
 		SHADER_PARAMETER(int32, NTMODebugView)
 		SHADER_PARAMETER(float, NTMOChromaAmount)
@@ -2485,6 +2493,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 		// 0 = trim never acts, -1 = the shipped behaviour.
 		PassParameters->NTMOTrimGuard = FMath::Clamp(CVarNTMOTrimGuard.GetValueOnRenderThread(),
 			-1.0f, 1.0f);
+		PassParameters->NTMOTrimChroma = (CVarNTMOTrimChroma.GetValueOnRenderThread() != 0) ? 1 : 0;
 		PassParameters->NTMODebugLightMap = LightMapTexture != nullptr
 			? CVarNTMODebugLightMap.GetValueOnRenderThread() : 0;
 		PassParameters->NTMODebugView = CVarNTMODebugView.GetValueOnRenderThread();
@@ -2671,6 +2680,9 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 
 	return FScreenPassTexture(Output);
 }
+
+
+
 
 
 

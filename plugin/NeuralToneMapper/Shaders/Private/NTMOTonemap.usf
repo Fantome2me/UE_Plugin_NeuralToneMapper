@@ -1,4 +1,4 @@
-﻿// Copyright (c) 2026. All Rights Reserved.
+// Copyright (c) 2026. All Rights Reserved.
 //
 // Final tone mapping pass. Replaces PostProcessTonemap.usf while the plugin is
 // enabled: UE's own tonemapping pass and combined LUT bake are skipped entirely
@@ -158,6 +158,9 @@ float NTMOMatchGuardDarkLo;
 float NTMOMatchGuardDarkHi;
 /** -1 = shipped guard weight, otherwise a fixed weight (0: trim never acts, 1: everywhere). */
 float NTMOTrimGuard;
+/** 0 (default): the trim moves luminance only and leaves the decoder's chroma alone.
+ *  1: per-channel, i.e. pull the pixel's chromaticity onto the reference (pre-1.1.58). */
+int NTMOTrimChroma;
 /** 1 = show Unlit, 2 = show log2(E). Diagnostics only; the image is otherwise replaced. */
 int NTMODebugLightMap;
 /** Chroma compensation applied to the decode path (see NTMO_DecodeChromaCompensate). */
@@ -393,9 +396,31 @@ void MainPS(
 				const float3 Target = clamp(RatioLow.rgb, WLo, WHi);
 				// +/-3 stops is a backstop against a degenerate cell, not a tuning knob; the
 				// window above is what decides how much correction is asked for.
-				const float3 Trim = clamp((Target - RatioLow.rgb) * NTMORatioStrength,
+				const float3 TrimRGB = clamp((Target - RatioLow.rgb) * NTMORatioStrength,
 					-3.0f, 1.5f) * GuardWeighted;
-				Decoded *= exp2(Trim);
+				// 1.1.58: the trim used to apply this PER CHANNEL, which pulls the decoder's
+				// chromaticity onto the reference's -- and the reference is a neutral film-curve
+				// port. On a blue shadow that lifts R and G while cutting B, which is exactly
+				// "the blues and the dark tones are gone". Measured on Main_Level: the
+				// per-channel form restored the level to +0.39 stops but cost 23% of the frame's
+				// saturation. The default below builds the correction from LUMINANCE instead:
+				// RatioLow.a is the reference's luminance for the cell, so the ratio the trim
+				// actually needs can be formed from it and the decoded luminance, and applying
+				// that scalar leaves hue and saturation untouched.
+				// r.NTMO.TrimChroma 1 restores the per-channel form for comparison.
+				if (NTMOTrimChroma != 0)
+				{
+					Decoded *= exp2(TrimRGB);
+				}
+				else
+				{
+					const float DecodedY = max(dot(Decoded, float3(0.2126f, 0.7152f, 0.0722f)), 1.0e-6f);
+					const float RatioY = log2(DecodedY / max(RatioLow.a, 1.0e-6f));
+					const float TargetY = clamp(RatioY, WLo, WHi);
+					const float TrimY = clamp((TargetY - RatioY) * NTMORatioStrength,
+						-3.0f, 1.5f) * GuardWeighted;
+					Decoded *= exp2(TrimY);
+				}
 			}
 			// ---- Near-black residual, fixed per pixel (1.1.13) ----------------
 			// Measured, not assumed: with the trim at full strength the band Unreal renders
@@ -621,6 +646,7 @@ void MainPS(
 
 	OutColor = float4(Encoded, 1.0f);
 }
+
 
 
 
