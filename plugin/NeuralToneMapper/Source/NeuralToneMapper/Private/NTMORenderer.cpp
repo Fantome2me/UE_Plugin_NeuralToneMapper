@@ -214,6 +214,12 @@ static TAutoConsoleVariable<int32> CVarNTMOLocalExposureRadius(
 // Local exposure pivots on a middle grey; this offsets it, which is the one free constant in
 // the approximation (the bilateral-grid base and a box-blur base differ by a constant on
 // any given content, and that constant is what the measured delta exposes).
+// 1.1.70: this knob is INERT under the shipping default. It only moves
+// NTMOLocalExposureMiddleGrey, and that is only read when
+// r.NTMO.LocalExposureSelfCentred is 0; the default is 1, which pivots on the base layer's own
+// frame mean instead. Three offsets (0 / +1 / +2) gave identical numbers on both maps before that
+// was noticed. Kept because the fixed-pivot path still uses it, but it does nothing unless
+// SelfCentred is 0 explicitly.
 static TAutoConsoleVariable<float> CVarNTMOLocalExposureMGOffset(
 	TEXT("r.NTMO.LocalExposureMGOffset"),
 	0.0f,
