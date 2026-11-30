@@ -94,6 +94,8 @@ int NTMOApplyExposure;
 float NTMOExposureScale = 1.0f;
 /** Diagnostic: constant subtracted from the finished display value (r.NTMO.OutputOffset). */
 float NTMOOutputOffset = 0.0f;
+/** Diagnostic: constant subtracted from the scene-linear colour before the curve. */
+float NTMOInputOffset = 0.0f;
 /** Local exposure: the base layer, the two contrast scales and the middle grey it pivots on. */
 Texture2D<float> NTMOLocalExposureBase;
 SamplerState NTMOLocalExposureBaseSampler;
@@ -266,6 +268,11 @@ void MainPS(
 	float3 LinearColor = SceneColor * NTMOSceneColorTint + Bloom;
 	LinearColor *= NTMO_VignetteMask(TextureUV, NTMOVignetteIntensity, NTMOVignetteAspect);
 	LinearColor = max(LinearColor, 0.0f) * Exposure;
+	// Diagnostic: subtract a constant in the SCENE-LINEAR domain (before the curve). The
+	// residual's shape -- a large lift in the darks, nothing in the brights -- is what an
+	// additive term in the input produces; a constant subtracted from the OUTPUT does not
+	// have that effect, which is why the earlier output-side test could not settle it.
+	LinearColor = max(LinearColor - NTMOInputOffset, 0.0f);
 
 	// ---- Local exposure (Unreal's bilateral-grid stage, approximated) --------
 	// PostProcessTonemap.usf:419-423 multiplies the scene by a per-pixel exposure derived from
@@ -614,6 +621,8 @@ void MainPS(
 
 	OutColor = float4(Encoded, 1.0f);
 }
+
+
 
 
 
