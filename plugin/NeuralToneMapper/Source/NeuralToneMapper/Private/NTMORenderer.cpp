@@ -206,6 +206,15 @@ static TAutoConsoleVariable<int32> CVarNTMOLocalExposureSelfCentred(
 	TEXT("the redistribution -- measured at +0.53 stops on Main_Level and -0.34 on the shrine,\n")
 	TEXT("i.e. the difference between the two maps' verdicts on this stage."),
 	ECVF_RenderThreadSafe);
+static TAutoConsoleVariable<float> CVarNTMOLocalExposureRangeSigma(
+	TEXT("r.NTMO.LocalExposureRangeSigma"),
+	0.6f,
+	TEXT("Range sigma in stops for the local exposure BASE layer. Neighbours contribute in\n")
+	TEXT("proportion to exp(-(dLogLum/sigma)^2), which is what makes the base bilateral instead\n")
+	TEXT("of a blur -- the engine's grid has log luminance as its third axis, so a bright object\n")
+	TEXT("must not drag the base up inside the dark region next to it. 0 restores the plain box\n")
+	TEXT("blur of 1.1.70 and earlier."),
+	ECVF_RenderThreadSafe);
 static TAutoConsoleVariable<int32> CVarNTMOLocalExposureRadius(
 	TEXT("r.NTMO.LocalExposureRadius"),
 	4,
@@ -738,6 +747,11 @@ public:
 		SHADER_PARAMETER(int32, NTMOLocalExposureSelfCentred)
 		SHADER_PARAMETER(float, NTMOLocalExposureMGCompensation)
 		SHADER_PARAMETER(float, NTMOLocalExposureStrength)
+		SHADER_PARAMETER(float, NTMOLocalExposureHighlightThreshold)
+		SHADER_PARAMETER(float, NTMOLocalExposureHighlightThresholdStrength)
+		SHADER_PARAMETER(float, NTMOLocalExposureShadowThreshold)
+		SHADER_PARAMETER(float, NTMOLocalExposureShadowThresholdStrength)
+		SHADER_PARAMETER(float, NTMOLocalExposureDetailStrength)
 		SHADER_PARAMETER(float, NTMOLocalExposureHighlightScale)
 		SHADER_PARAMETER(float, NTMOLocalExposureShadowScale)
 		SHADER_PARAMETER(float, NTMOLocalExposureMiddleGrey)
@@ -879,6 +893,7 @@ public:
 		SHADER_PARAMETER_SAMPLER(SamplerState, NTMOLogLumSampler)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, RWNTMOLogBase)
 		SHADER_PARAMETER(int32, NTMOLogBaseRadius)
+	SHADER_PARAMETER(float, NTMOLogBaseRangeSigma)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -2533,6 +2548,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			BlurParams->RWNTMOLogBase = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(LogBaseTex));
 			BlurParams->NTMOLogBaseRadius = FMath::Clamp(
 				CVarNTMOLocalExposureRadius.GetValueOnRenderThread(), 0, 16);
+			BlurParams->NTMOLogBaseRangeSigma = CVarNTMOLocalExposureRangeSigma.GetValueOnRenderThread();
 			TShaderMapRef<FNTMOLogBaseCS> LogBaseShader(GetGlobalShaderMap(View.GetFeatureLevel()));
 			FComputeShaderUtils::AddPass(
 				GraphBuilder,
@@ -2567,13 +2583,30 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			PassParameters->NTMOLocalExposureEnabled = bLE ? 1 : 0;
 			PassParameters->NTMOLocalExposureSelfCentred =
 				FMath::Clamp(CVarNTMOLocalExposureSelfCentred.GetValueOnRenderThread(), 0, 2);
-			// PostProcessLocalExposure.cpp:199 â€?the engine folds this into its pivot. The
+			// PostProcessLocalExposure.cpp:199 -the engine folds this into its pivot. The
 			// division by the exposure-compensation terms at :204 is left out; it is 1 unless
 			// an exposure-compensation curve is in use, which this project does not set.
 			PassParameters->NTMOLocalExposureStrength = FMath::Clamp(
 				CVarNTMOLocalExposureStrength.GetValueOnRenderThread(), -3.0f, 3.0f);
 			PassParameters->NTMOLocalExposureMGCompensation = FMath::Pow(2.0f, FMath::Clamp(
 				View.FinalPostProcessSettings.LocalExposureMiddleGreyBias, -8.0f, 8.0f));
+			{
+				// 1.1.74: the four threshold terms, read from the same settings struct the engine
+				// reads them from (PostProcessLocalExposure.cpp:246-249). They were missing from
+				// the plugin's copy of CalculateLogLocalExposure, and they are what makes the
+				// stage scene-adaptive instead of a fixed redistribution.
+				const FPostProcessSettings& LESettings = View.FinalPostProcessSettings;
+				PassParameters->NTMOLocalExposureHighlightThreshold =
+					FMath::Max(LESettings.LocalExposureHighlightThreshold, 0.0f);
+				PassParameters->NTMOLocalExposureHighlightThresholdStrength =
+					FMath::Clamp(LESettings.LocalExposureHighlightThresholdStrength, 0.0f, 0.999f);
+				PassParameters->NTMOLocalExposureShadowThreshold =
+					FMath::Max(LESettings.LocalExposureShadowThreshold, 0.0f);
+				PassParameters->NTMOLocalExposureShadowThresholdStrength =
+					FMath::Clamp(LESettings.LocalExposureShadowThresholdStrength, 0.0f, 0.999f);
+				PassParameters->NTMOLocalExposureDetailStrength =
+					FMath::Max(LESettings.LocalExposureDetailStrength, 0.0f);
+			}
 			PassParameters->NTMOLocalExposureBase = bLE
 				? LocalExposureBaseTexture : SceneColor.Texture;
 			PassParameters->NTMOLocalExposureBaseSampler =

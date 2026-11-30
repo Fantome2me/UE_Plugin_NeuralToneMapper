@@ -108,6 +108,12 @@ int NTMOLocalExposureEnabled;
 int NTMOLocalExposureSelfCentred;
 /** 2^LocalExposureMiddleGreyBias: the PP setting term the engine folds into its pivot. */
 float NTMOLocalExposureMGCompensation;
+// 1.1.74: the four threshold terms from View.FinalPostProcessSettings, previously omitted.
+float NTMOLocalExposureHighlightThreshold;
+float NTMOLocalExposureHighlightThresholdStrength;
+float NTMOLocalExposureShadowThreshold;
+float NTMOLocalExposureShadowThresholdStrength;
+float NTMOLocalExposureDetailStrength;
 /** 1.1.69: signed strength on the contrast scale; negative flips the stage's direction. */
 float NTMOLocalExposureStrength;
 float NTMOLocalExposureHighlightScale;
@@ -386,11 +392,43 @@ void MainPS(
 		// flips which way the operator pushes without touching its magnitude, which is the
 		// cheapest way to find out whether the discrepancy is a sign error or a magnitude error.
 		const float ContrastScale = 1.0f + NTMOLocalExposureStrength * (SelectedScale - 1.0f);
-		// Detail is carried through untouched, so the low-frequency part is all that moves.
-		// With DetailStrength = 1 the whole expression collapses to a pull of the base layer
-		// toward the middle grey -- no detail loss, no halo amplification of the detail term.
-		const float DetailLogLum = LogLum - Base;
-		const float LogLocalLum = Pivot + BaseCentered * ContrastScale + DetailLogLum;
+		// The threshold block. Missing until 1.1.74, and it is the term that makes the stage
+		// scene-adaptive: near the middle grey the operator is faded out, so a low-contrast frame
+		// gets almost nothing while a frame with strong local contrast gets the full
+		// redistribution. Verbatim from CalculateLogLocalExposure in
+		// PostProcessHistogramCommon.ush.
+		//
+		// Measured why it matters: without it one pivot fixes the shrine (-0.390 -> -0.090) and
+		// breaks Main_Level (+0.004 -> +0.508); the other pivot does the reverse. The engine has
+		// no such dilemma because these thresholds hand each scene its own amount.
+		float ThresholdOffset = 0.0f;
+		{
+			const float AbsCentred = abs(BaseCentered);
+			float M;
+			float T;
+			if (BaseCentered > 0.0f)
+			{
+				M = max(0.0f, BaseCentered - NTMOLocalExposureHighlightThreshold);
+				T = smoothstep(NTMOLocalExposureHighlightThreshold,
+					NTMOLocalExposureHighlightThreshold
+						+ rcp(max(1.0f - NTMOLocalExposureHighlightThresholdStrength, 1.0e-3f)),
+					AbsCentred);
+			}
+			else
+			{
+				M = min(0.0f, BaseCentered + NTMOLocalExposureShadowThreshold);
+				T = smoothstep(NTMOLocalExposureShadowThreshold,
+					NTMOLocalExposureShadowThreshold
+						+ rcp(max(1.0f - NTMOLocalExposureShadowThresholdStrength, 1.0e-3f)),
+					AbsCentred);
+			}
+			ThresholdOffset = (BaseCentered - M) * (1.0f - T);
+			BaseCentered -= ThresholdOffset;
+		}
+		// Detail is carried through at DetailStrength, so the low-frequency part is all that moves.
+		const float DetailLogLum = (LogLum - Base) * NTMOLocalExposureDetailStrength;
+		const float LogLocalLum =
+			Pivot + ThresholdOffset + BaseCentered * ContrastScale + DetailLogLum;
 		LocalExposureApplied = LinearColor * exp2(LogLocalLum - LogLum);
 	}
 	LinearColor = LocalExposureApplied;

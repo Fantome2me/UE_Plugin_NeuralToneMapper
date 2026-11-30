@@ -24,6 +24,23 @@ RWTexture2D<float> RWNTMOLogBase;
 /** Radius in cells. One cell is 8 full-resolution pixels, so 4 is a 64 pixel radius. */
 int NTMOLogBaseRadius;
 
+/**
+ * Range sigma, in stops. 0 restores the plain box blur (1.1.70 and earlier).
+ *
+ * This is the part that makes the base a BILATERAL base rather than a blur: a neighbour only
+ * contributes in proportion to how close its log luminance is to the centre cell's. That is the
+ * essential property of the engine's grid -- its third dimension is log luminance, so a bright
+ * object does not drag the base up inside the dark region next to it.
+ *
+ * Measured why it matters: on the shrine the box-blur base made the whole stage weaker AND
+ * pushed the frame the wrong way (0.0948..0.1004 -> 0.0853..0.0898) while the engine's own stage
+ * brightens that map by +0.4..+0.5 stops. A blur mixes the bright green screen and sky into the
+ * dark shrine, which raises the base exactly where it should be lowest, and the gain is
+ * 2^(-(1 - ContrastScale) * (Base - pivot)) -- so raising the base turns a brightening into a
+ * dimming. Edge preservation is what restores the sign, not the strength.
+ */
+float NTMOLogBaseRangeSigma;
+
 #define NTMO_LOGBASE_GROUP 8
 
 [numthreads(NTMO_LOGBASE_GROUP, NTMO_LOGBASE_GROUP, 1)]
@@ -38,6 +55,11 @@ void MainCS_LogBase(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	const int2 P = int2(DispatchThreadId.xy);
 	const int R = max(NTMOLogBaseRadius, 0);
+	const float Centre = NTMOLogLum.Load(int3(P, 0));
+
+	// exp(-(d/sigma)^2) written as exp2 so it is one instruction; 1.44269504 = log2(e).
+	const float RangeK = (NTMOLogBaseRangeSigma > 1.0e-3f)
+		? 1.44269504f / (NTMOLogBaseRangeSigma * NTMOLogBaseRangeSigma) : 0.0f;
 
 	// Separable would be two passes and two dispatches; at 1/8 resolution a single 2D box of
 	// radius 4 is 81 taps over a 240x135 grid, which is cheaper than the extra pass adds in
@@ -49,10 +71,19 @@ void MainCS_LogBase(uint3 DispatchThreadId : SV_DispatchThreadID)
 		[loop] for (int dx = -R; dx <= R; ++dx)
 		{
 			const int2 Q = clamp(P + int2(dx, dy), int2(0, 0), int2((int)W - 1, (int)H - 1));
-			Sum += NTMOLogLum.Load(int3(Q, 0));
-			Count += 1.0f;
+			const float V = NTMOLogLum.Load(int3(Q, 0));
+			// Spatial falloff keeps the box's hard edge from showing as a ring; the range term
+			// is what makes it bilateral. With RangeK == 0 both collapse to the old box blur.
+			float Wgt = rcp(1.0f + 0.25f * (float)(dx * dx + dy * dy));
+			if (RangeK > 0.0f)
+			{
+				const float dL = V - Centre;
+				Wgt *= exp2(-dL * dL * RangeK);
+			}
+			Sum += V * Wgt;
+			Count += Wgt;
 		}
 	}
 
-	RWNTMOLogBase[P] = Sum / max(Count, 1.0f);
+	RWNTMOLogBase[P] = Sum / max(Count, 1.0e-6f);
 }
