@@ -1,3 +1,62 @@
+## 1.1.42 — 更正 1.1.41 的解读；并确认引擎与插件的算式逐项相同
+
+### 更正：1.1.41 的二分表是**累积**的，不是单变量
+
+那个脚本的每个状态只设置自己的 cvar，**状态之间不会复位**。所以表里的
+"关 bloom/光晕 = +0.220"其实是"雾+Lumen+TSR+bloom+光晕+TonemapperQuality 全关"的结果，
+不是单独关 bloom。这一版重跑了一个干净的单变量对照：
+
+| 状态 | 面片 | 背景 | 整帧 |
+|---|---|---|---|
+| 全开 | +0.852 | +0.981 | +0.561 |
+| **仅关 bloom / 光晕 / TonemapperQuality** | +0.806 | +0.826 | **+0.498** |
+
+**所以 bloom/镜头光晕只值 0.06 档，不是 0.34 档。1.1.41 里那个 0.34 撤回。**
+（雾/Lumen/TSR 的"累积 0.28 档"仍然成立，但同样不能归给其中任何单独一项。）
+
+### 暗角：无影响
+
+同一状态下关掉插件的暗角（`r.NTMO.Vignette 0`）：面片 +0.806 → +0.813，
+背景 +0.826 → +0.827，整帧 +0.498 → +0.499。**暗角在画面中部没有多余贡献，排除。**
+
+### 本地曝光：干净地量到 +0.70 档，而且完全均匀
+
+| 状态 | 面片 | 背景 | 整帧 |
+|---|---|---|---|
+| 干净状态 | +0.806 | +0.826 | +0.498 |
+| + 打开插件本地曝光 | **+1.512** | **+1.619** | **+1.101** |
+
+面片 +0.71、背景 +0.79、整帧 +0.60——**三个区域同一量级**，说明在这张图上本地曝光
+就是一个近均匀的乘数（和 1.1.35 的"半径无关"结论一致）。所以它的**形状**不可能错，
+错的只能是**幅度**；而且它是让画面变**亮**的，和残差同向，所以在残差清零之前不能开。
+
+### 引擎与插件的算式：逐项相同
+
+`PostProcessTonemap.usf:528-531`：
+
+```
+FinalLinearColor  = SceneColor × SceneColorTint × (OneOverPreExposure × GlobalExposure × VignetteMask × LocalExposure);
+FinalLinearColor += Bloom × (OneOverPreExposure × GlobalExposure × VignetteMask);
+```
+
+插件是 `(SceneColor × tint + Bloom) × mask × (OneOverPre × GlobalExposure)`，
+把 `LocalExposure = 1` 代入后**逐项一致**。所以剩下的 0.81 档不可能来自算术，
+只能来自那四个**输入值**之一：
+
+| 输入 | 插件取值 | 引擎取值 | 状态 |
+|---|---|---|---|
+| `SceneColor` | `Inputs.GetInput(SceneColor)` | 同一张 | 待验证 |
+| `SceneColorTint` | `PP.SceneColorTint` | **`ColorScale0.rgb × SceneColorApplyParamaters[0].xyz`** | **插件看不到后者** |
+| `OneOverPre × GlobalExp` | 视图 uniform + 眼适应 buffer | 同一对 | 已实测乘积 |
+| `VignetteMask` | 自算（1.1.27）| `ComputeVignetteMask` | 已排除（本版）|
+
+### 下一轮
+
+`SceneColorApplyParamaters[0]` 是唯一"引擎有、插件拿不到"的因子（FFT bloom 的能量守恒缩放）。
+做法：加一个 `r.NTMO.SceneTintScale`（默认 1），在干净状态下试
+`SceneColorTint ×= 1/1.75`（因为 2^0.81 = 1.75），看已知量面片的 +0.81 档是否归零。
+归零则确认这个因子就是缺失项，再研究怎么从插件侧取到它。
+
 ## 1.1.41 — 逐特性二分：雾、Lumen、TSR 都不是元凶；bloom/镜头光晕值约 0.34 档
 
 同一批已知发光度面片，同一机位，同一进程，逐个关掉 Main_Level 的渲染特性：
