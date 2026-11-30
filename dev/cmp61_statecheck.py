@@ -59,7 +59,11 @@ def main():
         # the plugin). A cross-cluster pair therefore fabricates an error of exactly that size --
         # 1.1.63 and 1.1.64 both fell into this and had to be retracted. Any pair further apart
         # than STATE_TOLERANCE is reported as UNRELIABLE instead of as a result.
-        STATE_TOLERANCE = 0.15
+        # Measured, not guessed: two plugin-off captures in the same state (J_ue 0.02249,
+        # M_man_ue2 0.02248) agree to 0.0006 stops, and two plugin-on captures in the same
+        # state (M_man_p 0.03504, M_man_p2 0.03500) to 0.004. 0.15 was so loose it let
+        # cross-state pairs through; 0.03 is six times the observed within-state spread.
+        STATE_TOLERANCE = 0.03
         state = np.log2(pY.mean() / ueY.mean())
         r = np.log2(np.maximum(pY, 1e-9) / np.maximum(ueY, 1e-9))
         level = np.log2(pY.mean() / ueY.mean())
