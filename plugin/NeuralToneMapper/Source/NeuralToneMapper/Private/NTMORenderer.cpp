@@ -1422,6 +1422,21 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 			sizeof(DefaultEyeAdaptation), 1, &DefaultEyeAdaptation,
 			sizeof(DefaultEyeAdaptation), ERDGInitialDataFlags::None);
 	}
+	// The engine's tonemap falls back to GetEyeAdaptationFixedExposure(View) when the eye
+	// adaptation buffer is missing; this pass falls back to 1.0. If that fallback is what is
+	// in play on a map, the whole picture is off by exactly the fixed exposure -- and it would
+	// only show on maps whose exposure is not already 1. Log both so the fallback is never
+	// assumed again.
+	{
+		static int32 ExposureLogCounter = 0;
+		const bool bHadBuffer = GetEyeAdaptationBuffer(GraphBuilder, View) != nullptr;
+		if (++ExposureLogCounter == 45 || (ExposureLogCounter % 600) == 0)
+		{
+			UE_LOG(LogTemp, Warning,
+				TEXT("[NTMO] EXPOSUREIN bufferValid=%d LastExp=%.5f | an invalid buffer makes this pass multiply by 1.0"),
+				bHadBuffer ? 1 : 0, (float)View.GetLastEyeAdaptationExposure());
+		}
+	}
 
 	// NTMOExposure stays at 1: exposure belongs to the pixel shader now.
 	const float ExposureValue = 1.0f;
@@ -2633,6 +2648,7 @@ FScreenPassTexture FNTMORenderer::AddPasses(
 
 	return FScreenPassTexture(Output);
 }
+
 
 
 

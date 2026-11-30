@@ -1,3 +1,51 @@
+## 1.1.44 — 排除了"眼适应 buffer 缺失"这条路径
+
+上一轮把残差收敛成一个常数乘数（约 0.8），并把嫌疑集中到曝光乘积
+`OneOverPreExposure × EyeAdaptationBuffer[0].x`。首先怀疑的是**兜底值**：
+引擎在 buffer 缺失时会用 `GetEyeAdaptationFixedExposure(View)`，
+而这个 pass 在缺失时乘的是 **1.0**——如果某张地图走的是兜底，画面就会整体差一个固定曝光，
+而且只在曝光不为 1 的地图上显现。
+
+新增日志（每次 600 pass 打印一次）：
+
+```
+[NTMO] EXPOSUREIN bufferValid=%d LastExp=%.5f | ...
+```
+
+实测两张地图都是：
+
+```
+EXPOSUREIN bufferValid=1 LastExp=2.00000
+```
+
+**两张图 buffer 都有效，兜底没被触发。这条路径排除。**
+
+### 顺带一个可疑的数字
+
+`GetLastEyeAdaptationExposure()` 在两张差别很大的地图上都恰好返回 **2.0**，
+而插件侧读到的 `OneOverPreExposure` 是 0.3477（土地庙）/ 0.921（Main_Level，钉死曝光时）。
+如果这个 2.0 就是 PreExposure，那么 `OneOverPreExposure` 应该等于 0.5，和实测不符——
+所以它多半不是 PreExposure 本身（`EyeAdaptation` 是适配出来的亮度，不是曝光）。
+下一轮不再靠它的名字猜，直接用下面的办法把 UE 的有效曝光量出来。
+
+### 下一轮：用已知量反解 UE 的有效曝光
+
+已知量面片提供了直接测量的办法。对一个面片：
+
+```
+UE 显示值 = LUT( film( V × Tint × Mask × E_ue ) )
+插件显示值 = LUT( film( V × Tint × Mask × E_plugin ) )
+```
+
+`V`（发光度）、`Tint`（0.55/0.78/1.0）、`Mask`（画面中部≈1）都已知，
+曲线+LUT 已在标板上验证过（误差 0.06 档）。于是：
+
+- `E_plugin` 可以由 `DebugView 9` 直接读到；
+- `E_ue` 可以用 UE 的显示值反解出来。
+
+**这是第一次能真正量到"引擎实际用了多少曝光"，而不是只看插件自己读了什么。**
+两者之比如果是 1.27，那么上一轮那个 0.8 的常数就被指认到曝光上了。
+
 ## 1.1.43 — 残差就是一个常数乘数：把场景乘 0.78 就归零了
 
 ### 先否掉上一版的猜测
