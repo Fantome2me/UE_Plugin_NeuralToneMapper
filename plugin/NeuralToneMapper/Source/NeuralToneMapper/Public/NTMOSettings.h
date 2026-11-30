@@ -515,9 +515,16 @@ public:
 	 *
 	 * Applied after the low-frequency trim, so it cannot be measured and cancelled by it,
 	 * and scaled by the display headroom, so it vanishes at the peak.
+	 *
+	 * 1.1.52: this was 0.20 by default, and measured against Unreal on the shrine it was
+	 * over-saturating: median chroma (max/min) was 1.448 against Unreal's 1.323, i.e. +8.9%.
+	 * The dose response measured in one process on that map was 0.0 -> 1.363 (+1.5%),
+	 * 0.2 -> 1.448 (+8.9%), 0.4 -> 1.542 (+16.5%). At 0.0 the colour matches Unreal to within
+	 * 1.5% instead of 9%, at a cost of 0.04 stops in level, so the default moved to 0.
+	 * The knob stays for projects whose decode really does come back desaturated.
 	 */
 	UPROPERTY(config, EditAnywhere, Category = "Unreal Match", meta = (ClampMin = "0.0", ClampMax = "1.0", DisplayName = "Decode Chroma Compensation"))
-	float DecodeChromaCompensation = 0.20f;
+	float DecodeChromaCompensation = 0.0f;
 
 	/** Enable the on-screen debug view (curve plot in the corner). */
 	UPROPERTY(config, EditAnywhere, Category = "Debug", meta = (DisplayName = "Show Debug Overlay"))
